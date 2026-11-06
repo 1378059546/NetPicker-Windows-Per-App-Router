@@ -99,11 +99,18 @@ class NicCard(tk.Frame):
                               bg=theme.BADGE["other"][0],
                               fg=theme.BADGE["other"][1], padx=7, pady=1)
         self.badge.pack(side="right")
+        # "默认路由"小标：显示在类型徽标左侧，仅在 update_data 时按需展示
+        self.default_lbl = tk.Label(top, text="默认路由",
+                                    font=theme.FONT_BADGE,
+                                    bg="#2a3140", fg=theme.TEXT_DIM,
+                                    padx=7, pady=1)
 
         body = tk.Frame(inner, bg=theme.CARD_BG)
         body.pack(fill="x", pady=(6, 0))
+        # 固定宽度 + 左对齐：速率文本每秒变化时不撑动卡片宽度
         self.rate_lbl = tk.Label(body, text="—", font=theme.FONT_MON_BIG,
-                                 bg=theme.CARD_BG, fg=theme.TEXT)
+                                 bg=theme.CARD_BG, fg=theme.TEXT,
+                                 width=12, anchor="w")
         self.rate_lbl.pack(side="left")
         self.spark = tk.Canvas(body, width=110, height=30, bg=theme.CARD_BG,
                                highlightthickness=0)
@@ -114,7 +121,8 @@ class NicCard(tk.Frame):
         self.sub_lbl.pack(anchor="w", pady=(2, 0))
 
         for widget in (self, inner, top, self.dot, self.name_lbl, self.badge,
-                       body, self.rate_lbl, self.spark, self.sub_lbl):
+                       self.default_lbl, body, self.rate_lbl, self.spark,
+                       self.sub_lbl):
             widget.configure(cursor="hand2")
             widget.bind("<Button-1>", self._click)
 
@@ -127,11 +135,15 @@ class NicCard(tk.Frame):
         self.configure(
             highlightbackground=theme.ACCENT if selected else theme.CARD_BG)
 
-    def update_data(self, nic) -> None:
+    def update_data(self, nic, default_ifname: str = "") -> None:
         self.name_lbl.config(text=nic.name)
         bg, fg = theme.BADGE.get(nic.kind, theme.BADGE["other"])
         self.badge.config(text=theme.KIND_LABEL.get(nic.kind, "其他"),
                           bg=bg, fg=fg)
+        if default_ifname and nic.name == default_ifname:
+            self.default_lbl.pack(side="right", padx=(0, 6))
+        else:
+            self.default_lbl.pack_forget()
         self.rate_lbl.config(text=format_rate(nic.recv_bps))
         self.sub_lbl.config(
             text=f"{nic.ip or '无 IPv4'} · ↑ {format_rate(nic.sent_bps)} · "
@@ -308,13 +320,15 @@ class MonitorView(tk.Frame):
                 card.grid(row=0, column=index, sticky="ew", padx=(0, 10))
                 self._nic_cards[name] = card
             for index in range(len(names)):
-                self.nic_area.grid_columnconfigure(index, weight=1)
+                # uniform 让各列等宽：卡片内文本长度变化不再互相撑动列宽
+                self.nic_area.grid_columnconfigure(index, weight=1,
+                                                   uniform="niccards")
         if self._filter_nic and self._filter_nic not in self._nic_cards:
             self._filter_nic = None
         for name, card in self._nic_cards.items():
             nic = snap.nics.get(name)
             if nic:
-                card.update_data(nic)
+                card.update_data(nic, default_ifname=snap.default_ifname)
             card.set_selected(name == self._filter_nic)
 
     def _filtered(self, snap: SampleSnapshot) -> tuple:
@@ -376,6 +390,18 @@ class MonitorView(tk.Frame):
             y0 = index * theme.MON_ROW_H
             self._draw_row(index, proc, y0, width)
 
+    def _badge(self, proc: ProcTraffic) -> tuple:
+        """行内线路徽标的 (文本, 颜色)，_draw_row 与 _update_rows 共用。
+
+        筛选态下未绑定但连接经由所选网卡的行，徽标改为"默认→{网卡}"，
+        直接回答"为什么这个未绑定的应用出现在这条线的筛选里"。
+        """
+        if proc.bound_adapter_name:
+            return proc.bound_adapter_name, theme.ACCENT
+        if self._filter_nic:
+            return f"默认→{self._filter_nic}", theme.ACCENT
+        return "未绑定", theme.TEXT_FAINT
+
     def _draw_row(self, index: int, proc: ProcTraffic, y0: int,
                   width: int) -> None:
         tag = f"row{index}"
@@ -412,8 +438,7 @@ class MonitorView(tk.Frame):
             42, y0 + 21, text=_clip(proc.name, 22), anchor="w",
             font=theme.FONT_BTN_BIG, fill=theme.TEXT, tags=(tag, "row"))
 
-        badge = proc.bound_adapter_name or "未绑定"
-        badge_color = theme.ACCENT if proc.bound_adapter_name else theme.TEXT_FAINT
+        badge, badge_color = self._badge(proc)
         items["badge"] = self.list_canvas.create_text(
             210, y0 + 21, text=_clip(badge, 12), anchor="w",
             font=theme.FONT_TINY, fill=badge_color, tags=(tag, "row"))
@@ -463,9 +488,9 @@ class MonitorView(tk.Frame):
             color = theme.RISK_COLOR.get(risk, theme.TEXT_DIM)
             self.list_canvas.itemconfigure(
                 items["name"], text=_clip(proc.name, 22))
+            badge, badge_color = self._badge(proc)
             self.list_canvas.itemconfigure(
-                items["badge"], text=_clip(proc.bound_adapter_name or "未绑定", 12),
-                fill=theme.ACCENT if proc.bound_adapter_name else theme.TEXT_FAINT)
+                items["badge"], text=_clip(badge, 12), fill=badge_color)
             self.list_canvas.itemconfigure(
                 items["rate"], text=_rate_text(proc))
             self.list_canvas.itemconfigure(

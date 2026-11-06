@@ -268,10 +268,12 @@ class MonitorThread(threading.Thread):
     TICK = 1.0
     HISTORY = 60
     RECENT_TTL = 20.0   # 短连接应用保留秒数
+    ROUTE_REFRESH_TICKS = 5  # 默认线路至少每 N 个 tick 强制刷新一次
 
-    def __init__(self, get_bindings, tick: float = TICK):
+    def __init__(self, get_bindings, tick: float = TICK, get_adapters=None):
         super().__init__(daemon=True, name="NetPickerMonitor")
         self._get_bindings = get_bindings
+        self._get_adapters = get_adapters  # 返回 Adapter 列表的回调（可空）
         self._tick = tick
         self._stop_evt = threading.Event()
         self._snapshot = None
@@ -281,6 +283,9 @@ class MonitorThread(threading.Thread):
         self._estats_mode = 0 if self._admin else 1
         self._ifindex_map = {}
         self._default_ifname = ""
+        self._kind_map = {}          # adapter.name -> kind（含 description 判定）
+        self._tick_count = 0         # 采样轮次（用于周期刷新默认线路）
+        self._last_nic_names = None  # 上一轮网卡名集合（变化即刷新）
 
         self._prev_nic = {}          # name -> (sent, recv)
         self._prev_conn = {}         # conn key -> (out, in)
@@ -299,6 +304,43 @@ class MonitorThread(threading.Thread):
 
     def stop(self) -> None:
         self._stop_evt.set()
+
+    # ---- 默认线路与网卡类型 ----
+
+    def _refresh_route(self) -> None:
+        """刷新 ifindex 映射与默认线路名。
+
+        Windows 路由随时可能变化（网卡禁用/恢复、切换网络），因此不能
+        永久缓存首次采样结果：首次采样、网卡集合变化或每
+        ROUTE_REFRESH_TICKS 个 tick 时调用。刷新失败时保留旧值并写
+        self.error，避免瞬时 API 异常清空默认线路显示。
+        """
+        try:
+            mapping = estats.get_ifindex_map()
+            idx = estats.default_ifindex()
+            name = ""
+            if idx is not None:
+                name = mapping.get(idx, ("", ""))[0]
+            if mapping:
+                self._ifindex_map = mapping
+            if name:
+                self._default_ifname = name
+        except Exception as exc:
+            self.error = f"刷新默认线路失败：{type(exc).__name__}: {exc}"
+
+    def _refresh_kind_map(self) -> None:
+        """从宿主适配器列表构建 name -> kind 映射。
+
+        enumerate_adapters 用完整 description 判定类型（如 USB 手机共享
+        网卡），比仅凭接口名的 _classify 更准确；取不到时再回退。
+        """
+        if self._get_adapters is None:
+            return
+        try:
+            adapters = self._get_adapters() or []
+        except Exception:
+            return
+        self._kind_map = {a.name: a.kind for a in adapters}
 
     # ---- 主循环 ----
 
@@ -404,11 +446,14 @@ class MonitorThread(threading.Thread):
         except Exception:
             stats = {}
 
-        if not self._ifindex_map:
-            self._ifindex_map = estats.get_ifindex_map()
-            idx = estats.default_ifindex()
-            if idx is not None:
-                self._default_ifname = self._ifindex_map.get(idx, ("", ""))[0]
+        self._tick_count += 1
+        names_now = {n for n in counters if "loopback" not in n.lower()}
+        if (not self._ifindex_map
+                or names_now != self._last_nic_names
+                or self._tick_count % self.ROUTE_REFRESH_TICKS == 0):
+            self._refresh_route()
+        self._last_nic_names = names_now
+        self._refresh_kind_map()
 
         ip_of = {}
         for ip, (name, _virtual) in ip2iface.items():
@@ -426,7 +471,8 @@ class MonitorThread(threading.Thread):
             d_recv = max(0, recv - prev[1]) if prev else 0
             self._prev_nic[name] = (sent, recv)
 
-            kind = _classify(name, "")
+            # 优先用带 description 判定的适配器类型（修复 USB 网卡误判）
+            kind = self._kind_map.get(name) or _classify(name, "")
             virtual = kind == "virtual"
             st = stats.get(name)
             is_up = bool(st.isup) if st else False

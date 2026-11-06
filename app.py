@@ -613,7 +613,8 @@ class NetPickerApp(TkinterDnD.Tk):
             return
         from monitor import MonitorThread
 
-        self.monitor_thread = MonitorThread(self.get_bindings)
+        self.monitor_thread = MonitorThread(
+            self.get_bindings, get_adapters=lambda: self.adapters)
         self.monitor_thread.start()
 
     def _stop_monitor(self) -> None:
