@@ -202,8 +202,10 @@ def check_launch_branches(app: "NetPickerApp", card) -> None:
         app.on_launch(adapter, entry, card, 0)
         pump(app, 2.0, cond=lambda: card._toast_text != "")
     check("空 IP：未调用 launch_bound", not calls, f"calls={calls}")
+    expect_noip = (f"{adapter.name} 当前没有可用 IPv4，已拒绝启动——"
+                   "若放任启动，流量会静默走默认线路")
     check("空 IP：UI 提示文案正确",
-          card._toast_text == "该网卡当前没有可用 IPv4，已取消启动",
+          card._toast_text == expect_noip,
           repr(card._toast_text))
 
     # (b) 旧版条目（无 workdir 键）：不得 KeyError，workdir 透传 None
@@ -223,7 +225,9 @@ def check_launch_branches(app: "NetPickerApp", card) -> None:
           bool(calls) and calls[0]["workdir"] is None,
           repr(calls[0] if calls else None))
     check("旧条目启动后给出成功 toast",
-          "已通过 192.168.9.9 启动" in card._toast_text, repr(card._toast_text))
+          "已通过 注入 启动" in card._toast_text
+          and f"出口 {adapter.name}" in card._toast_text,
+          repr(card._toast_text))
 
     # (c) 新条目：workdir 与 args 原样透传
     card._clear_toast()

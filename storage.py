@@ -31,6 +31,23 @@ def get_route(app: dict) -> str:
     return route if route in VALID_ROUTES else "auto"
 
 
+def set_route(app: dict, route: str) -> None:
+    """写单个应用条目的通道设置；非法值抛 ValueError。
+
+    route="auto" 时直接移除键（缺省即 auto），避免给从未手动设置过
+    通道的条目凭空加键。
+    """
+    if not isinstance(app, dict):
+        raise ValueError(f"应用条目必须是 dict，得到 {type(app).__name__}")
+    if route not in VALID_ROUTES:
+        raise ValueError(
+            f"非法 route：{route!r}（可选 {'/'.join(VALID_ROUTES)}）")
+    if route == "auto":
+        app.pop(ROUTE_KEY, None)
+    else:
+        app[ROUTE_KEY] = route
+
+
 def load_config() -> dict:
     """读取配置；文件缺失或损坏时返回空 dict。"""
     try:

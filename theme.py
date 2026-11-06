@@ -21,6 +21,14 @@ TITLEBAR_BTN_HOVER = "#2a3140"   # 标题栏按钮悬停背景
 TITLEBAR_CLOSE_HOVER = "#e81123"  # 关闭按钮悬停背景（系统红）
 TITLEBAR_H_PT = 30          # 标题栏高度（磅），按 tk scaling 换算像素
 
+# ---- 启动通道徽标（背景色, 文字色）与标签 ----
+ROUTE_BADGE = {
+    "auto": ("#2e3540", "#98a1ad"),   # 中性
+    "inject": ("#27406e", "#7aa9ff"), # 蓝（ForceBindIP 注入）
+    "proxy": ("#1d4a3a", "#3ddc84"),  # 青/绿（本地 SOCKS5 代理）
+}
+ROUTE_LABEL = {"auto": "自动", "inject": "注入", "proxy": "代理"}
+
 # ---- 网卡类型徽标（背景色, 文字色） ----
 BADGE = {
     "wired": ("#2f6df0", "#eaf1ff"),

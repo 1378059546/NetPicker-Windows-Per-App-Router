@@ -831,5 +831,187 @@ class AddPathsRobustnessTest(unittest.TestCase):
         self.assertEqual(len(apps), 1)
 
 
+class StorageRouteTest(unittest.TestCase):
+    """storage.set_route / get_route：通道字段的读写与校验。"""
+
+    def test_set_route_writes_value(self) -> None:
+        app = {"name": "a", "exe_path": "x"}
+        storage.set_route(app, "proxy")
+        self.assertEqual(app["route"], "proxy")
+        storage.set_route(app, "inject")
+        self.assertEqual(app["route"], "inject")
+
+    def test_set_route_auto_removes_key(self) -> None:
+        """切回 auto 时移除键，不给条目留冗余字段。"""
+        app = {"name": "a", "exe_path": "x", "route": "proxy"}
+        storage.set_route(app, "auto")
+        self.assertNotIn("route", app)
+        self.assertEqual(storage.get_route(app), "auto")
+
+    def test_set_route_invalid_raises_valueerror(self) -> None:
+        app = {"name": "a", "exe_path": "x"}
+        with self.assertRaises(ValueError):
+            storage.set_route(app, "xxx")
+        with self.assertRaises(ValueError):
+            storage.set_route(app, "")
+        self.assertNotIn("route", app, "非法值不得写入")
+
+    def test_get_route_missing_and_invalid_fall_back_to_auto(self) -> None:
+        self.assertEqual(storage.get_route({"name": "a"}), "auto")
+        self.assertEqual(storage.get_route({"route": "xxx"}), "auto")
+        self.assertEqual(storage.get_route({"route": None}), "auto")
+
+
+class RouteBadgeTest(unittest.TestCase):
+    """启动器卡片通道徽标：三态文本 + tooltip 来自 explain_route_mode。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import app
+        from tkinterdnd2 import TkinterDnD
+
+        cls.app_mod = app
+        cls.root = TkinterDnD.Tk()
+        cls.root.withdraw()
+        cls.adapter = adapters.Adapter(id="{G-BADGE}", name="徽标网卡",
+                                       description="", ip="10.1.1.3",
+                                       status="Up", kind="wired")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.root.destroy()
+
+    def _card(self, apps: list):
+        return self.app_mod.AdapterCard(self.root, self.adapter, apps,
+                                        host=object())
+
+    @staticmethod
+    def _badge_text(card, idx: int) -> str:
+        texts = [card.itemcget(item, "text")
+                 for item in card.find_withtag(f"route{idx}")
+                 if card.type(item) == "text"]
+        return texts[0] if texts else ""
+
+    def test_badge_texts_three_states(self) -> None:
+        exe = str(PY_EXE)
+        card = self._card([
+            {"name": "A", "exe_path": exe, "args": []},
+            {"name": "B", "exe_path": exe, "args": [], "route": "inject"},
+            {"name": "C", "exe_path": exe, "args": [], "route": "proxy"},
+        ])
+        self.assertEqual(self._badge_text(card, 0), "自动")
+        self.assertEqual(self._badge_text(card, 1), "注入")
+        self.assertEqual(self._badge_text(card, 2), "代理")
+
+    def test_badge_item_click_does_not_launch(self) -> None:
+        """徽标上的 <Button-1> 绑定不得指向 _launch（与启动区分）。"""
+        card = self._card([{"name": "A", "exe_path": str(PY_EXE), "args": []}])
+        raw = card.tag_bind("route0", "<Button-1>")
+        raw = raw.decode() if isinstance(raw, bytes) else raw
+        handlers = [h for h in raw.split() if h != "<Button-1>"]
+        self.assertTrue(handlers, "徽标应绑定自己的 <Button-1> 处理器")
+        for h in handlers:
+            h = h.decode() if isinstance(h, bytes) else h
+            self.assertNotIn("launch", h.lower(),
+                             "徽标点击不得触发启动")
+
+    def test_tooltip_text_contains_explain_reason(self) -> None:
+        exe = str(PY_EXE)
+        card = self._card([
+            {"name": "A", "exe_path": exe, "args": []},
+            {"name": "B", "exe_path": exe, "args": [], "route": "proxy"},
+        ])
+        _mode, reason = launcher.explain_route_mode(exe)
+        self.assertIn(reason, card.route_tooltip_text(0),
+                      "auto 徽标 tooltip 必须包含 explain_route_mode 的理由")
+        # 强制代理但检测结果为注入 → 提醒文案
+        text = card.route_tooltip_text(1)
+        self.assertIn("已强制代理", text)
+        self.assertIn("改回注入", text)
+
+
+class RouteSwitchConfigTest(unittest.TestCase):
+    """on_set_route：写回配置只动目标条目，其他条目不凭空加键。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import app
+        cls.app_mod = app
+        cls.adapter = adapters.Adapter(id="{G-ROUTE}", name="通道网卡",
+                                       description="", ip="10.1.1.4",
+                                       status="Up", kind="wired")
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="netpicker_route_"))
+        self._cfg_path = self.tmp / "config.json"
+        self._patcher = mock.patch.multiple(
+            storage, CONFIG_DIR=self.tmp, CONFIG_PATH=self._cfg_path)
+        self._patcher.start()
+        self.config = {
+            "{G-ROUTE}": [
+                {"name": "A", "exe_path": str(PY_EXE), "args": []},
+                {"name": "B", "exe_path": str(PY_EXE), "args": [],
+                 "route": "inject"},
+            ],
+            "{G-OTHER}": [{"name": "C", "exe_path": str(PY_EXE), "args": []}],
+        }
+        self.host = _FakeHost(self.adapter, self.config)
+
+    def tearDown(self) -> None:
+        self._patcher.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _on_disk(self) -> dict:
+        return json.loads(self._cfg_path.read_text(encoding="utf-8"))
+
+    def _switch(self, idx: int, route: str) -> None:
+        self.app_mod.NetPickerApp.on_set_route(
+            self.host, self.adapter, idx, route)
+
+    def test_switch_proxy_persists_only_target(self) -> None:
+        self._switch(0, "proxy")
+        on_disk = self._on_disk()
+        self.assertEqual(on_disk["{G-ROUTE}"][0].get("route"), "proxy")
+        # 其他条目不受影响：B 保持原有 inject，其他网卡条目不凭空加键
+        self.assertEqual(on_disk["{G-ROUTE}"][1].get("route"), "inject")
+        self.assertNotIn("route", on_disk["{G-OTHER}"][0])
+        # 卡片徽标同步刷新
+        self.assertTrue(self.host.card.reloads >= 1)
+        self.assertEqual(self.host.card.apps[0].get("route"), "proxy")
+        msg, ok = self.host.card.toasts[-1]
+        self.assertTrue(ok)
+        self.assertIn("已切换为强制代理", msg)
+        self.assertIn("通道网卡", msg, "toast 应写明出口网卡")
+
+    def test_switch_auto_removes_key(self) -> None:
+        self._switch(1, "auto")
+        on_disk = self._on_disk()
+        self.assertNotIn("route", on_disk["{G-ROUTE}"][1])
+        msg, _ = self.host.card.toasts[-1]
+        self.assertIn("已切换为自动", msg)
+
+    def test_invalid_route_rejected_with_toast(self) -> None:
+        self._switch(0, "xxx")
+        msg, ok = self.host.card.toasts[-1]
+        self.assertFalse(ok)
+        self.assertIn("无效通道", msg)
+        self.assertEqual(self.host.config_data, self.config, "内存配置不得被改动")
+        self.assertFalse(self._cfg_path.exists(), "非法值不得落盘")
+
+    def test_forced_proxy_on_non_chromium_warns(self) -> None:
+        """python.exe 检测结果为注入，强制代理时 toast 必须带提醒。"""
+        mode, _ = launcher.explain_route_mode(str(PY_EXE))
+        self.assertEqual(mode, "inject", "前提：PY_EXE 应判定为注入通道")
+        self._switch(0, "proxy")
+        msg, _ = self.host.card.toasts[-1]
+        self.assertIn("可能不认代理参数", msg)
+        self.assertIn("改回注入", msg)
+
+    def test_index_out_of_range_is_safe(self) -> None:
+        self._switch(9, "proxy")  # 不抛异常，配置不变
+        self.assertEqual(self.host.config_data, self.config)
+        self.assertFalse(self._cfg_path.exists(), "越界操作不得落盘")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

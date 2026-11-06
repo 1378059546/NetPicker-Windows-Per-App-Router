@@ -18,8 +18,8 @@ import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
 from icons import get_app_icon
 from launcher import (ASSETS_DIR, LaunchHandle, LauncherError,
-                      detect_route_mode, launch_bound, launch_proxied,
-                      resolve_shortcut)
+                      detect_route_mode, explain_route_mode, launch_bound,
+                      launch_proxied, resolve_shortcut)
 from relay import EgressUnavailable
 
 APP_EXTS = (".exe", ".lnk")
@@ -323,10 +323,11 @@ class AdapterCard(tk.Canvas):
         # 底部 toast
         if self._toast_text:
             color = theme.ACCENT if self._toast_ok else theme.DANGER
-            round_rect(self, w / 2 - 175, h - 46, w / 2 + 175, h - 10, 10,
+            round_rect(self, w / 2 - 175, h - 52, w / 2 + 175, h - 10, 10,
                        fill=theme.TOOLTIP_BG, outline=color)
-            self.create_text(w / 2, h - 28, text=self._toast_text,
-                             font=theme.FONT_TINY,
+            self.create_text(w / 2, h - 31, text=self._toast_text,
+                             font=theme.FONT_TINY, justify="center",
+                             width=330,
                              fill=theme.TEXT if self._toast_ok else theme.DANGER)
 
     def _draw_apps(self) -> None:
@@ -351,6 +352,17 @@ class AdapterCard(tk.Canvas):
                                  fill="#3ddc84", outline=theme.CARD_BG, width=2,
                                  tags=("run", f"run{i}"))
 
+            # 通道徽标（名称下方小胶囊）：点击/悬停显示判定理由，不触发启动
+            route = storage.get_route(app)
+            badge_bg, badge_fg = theme.ROUTE_BADGE.get(
+                route, theme.ROUTE_BADGE["auto"])
+            round_rect(self, cx - 24, cy + 64, cx + 24, cy + 80, 8,
+                       fill=badge_bg, outline="", tags=("route_badge",
+                                                        f"route{i}"))
+            self.create_text(cx, cy + 72, text=theme.ROUTE_LABEL[route],
+                             font=theme.FONT_BADGE, fill=badge_fg,
+                             tags=("route_badge", f"route{i}"))
+
             self.tag_bind(f"app{i}", "<Button-1>",
                           lambda e, idx=i: self._launch(idx))
             self.tag_bind(f"app{i}", "<Button-3>",
@@ -358,6 +370,12 @@ class AdapterCard(tk.Canvas):
             self.tag_bind(f"app{i}", "<Enter>",
                           lambda e, idx=i: self._schedule_tooltip(idx))
             self.tag_bind(f"app{i}", "<Leave>",
+                          lambda e: self._cancel_tooltip())
+            self.tag_bind(f"route{i}", "<Button-1>",
+                          lambda e, idx=i: self._show_route_tooltip(idx))
+            self.tag_bind(f"route{i}", "<Enter>",
+                          lambda e, idx=i: self._schedule_route_tooltip(idx))
+            self.tag_bind(f"route{i}", "<Leave>",
                           lambda e: self._cancel_tooltip())
 
     # ---- 应用交互 ----
@@ -376,6 +394,22 @@ class AdapterCard(tk.Canvas):
         menu.add_command(label="✕  移除此应用",
                          command=lambda: self.host.on_remove(self.adapter, idx))
         menu.add_separator()
+
+        # 通道子菜单：auto / inject / proxy，当前值打 ✓
+        route = storage.get_route(self.apps[idx])
+        route_menu = tk.Menu(menu, tearoff=0, bg=theme.CARD_BG, fg=theme.TEXT,
+                             activebackground="#2a3140",
+                             activeforeground=theme.TEXT,
+                             font=theme.FONT_BTN, bd=1)
+        for value, label in (("auto", "自动（默认）"), ("inject", "强制注入"),
+                             ("proxy", "强制代理")):
+            mark = "✓ " if route == value else "    "
+            route_menu.add_command(
+                label=mark + label,
+                command=lambda v=value, i=idx: self.host.on_set_route(
+                    self.adapter, i, v))
+        menu.add_cascade(label="通道 ▸", menu=route_menu)
+
         menu.add_command(label="打开文件位置",
                          command=lambda: self._reveal(idx))
         try:
@@ -414,6 +448,30 @@ class AdapterCard(tk.Canvas):
             except Exception:
                 pass
             self._tooltip = None
+
+    # ---- 通道徽标 tooltip ----
+
+    def route_tooltip_text(self, idx: int) -> str:
+        """徽标悬停文案：来自 explain_route_mode 的判定理由。"""
+        app = self.apps[idx]
+        route = storage.get_route(app)
+        detected, reason = explain_route_mode(app.get("exe_path", ""))
+        det = theme.ROUTE_LABEL.get(detected, detected)
+        if route == "auto":
+            return f"自动通道（将走{det}）：{reason}"
+        if route == detected:
+            return f"强制{theme.ROUTE_LABEL[route]}通道：{reason}"
+        return (f"已强制{theme.ROUTE_LABEL[route]}通道"
+                f"（检测结果为{det}）：{reason}；如无法上网请改回注入")
+
+    def _schedule_route_tooltip(self, idx: int) -> None:
+        self._cancel_tooltip()
+        self._tooltip_job = self.after(
+            550, lambda: self._show_route_tooltip(idx))
+
+    def _show_route_tooltip(self, idx: int) -> None:
+        self._tooltip_job = None
+        self._tooltip = Tooltip(self, self.route_tooltip_text(idx))
 
 
 class NetPickerApp(TkinterDnD.Tk):
@@ -905,6 +963,42 @@ class NetPickerApp(TkinterDnD.Tk):
         card.reload(apps)
         card.toast(f"已移除 {removed.get('name', '')}")
 
+    def on_set_route(self, adapter: Adapter, idx: int, route: str) -> None:
+        """右键菜单切换某应用的启动通道（写回配置并刷新徽标）。
+
+        只修改被操作的条目；auto 时移除 route 键，不给其他条目凭空加键。
+        """
+        card = self.cards.get(adapter.id)
+        if card is None:
+            return
+        apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+        if not 0 <= idx < len(apps):
+            return
+        app = apps[idx]
+        try:
+            storage.set_route(app, route)
+        except ValueError:
+            card.toast(f"无效通道设置：{route}", ok=False)
+            return
+        storage.set_apps(self.config_data, adapter.id, adapter.name, apps)
+        storage.save_config(self.config_data)
+        card.reload(storage.get_apps(self.config_data, adapter.id,
+                                     adapter.name))
+
+        name = app.get("name", "")
+        label = {"auto": "自动", "inject": "强制注入", "proxy": "强制代理"}.get(
+            route, route)
+        if route == "auto":
+            mode = detect_route_mode(app["exe_path"])
+            card.toast(f"已切换为自动：{name} 将按类型走"
+                       f"{theme.ROUTE_LABEL[mode]}通道（{adapter.name}）")
+            return
+        msg = (f"已切换为{label}：{name} 将通过"
+               f"{theme.ROUTE_LABEL[route]}走 {adapter.name}")
+        if route == "proxy" and detect_route_mode(app["exe_path"]) != "proxy":
+            msg += "；该应用可能不认代理参数，若无法上网请改回注入"
+        card.toast(msg)
+
     def on_launch(self, adapter: Adapter, app: dict,
                   card: AdapterCard, idx: int) -> None:
         """启动前现查现用网卡 IP，按 route 选择双通道并给出反馈。
@@ -917,7 +1011,8 @@ class NetPickerApp(TkinterDnD.Tk):
             ip = current_ip_for(adapter)
             if not ip:
                 self._ui(lambda: card.toast(
-                    "该网卡当前没有可用 IPv4，已取消启动", ok=False))
+                    f"{adapter.name} 当前没有可用 IPv4，已拒绝启动——"
+                    "若放任启动，流量会静默走默认线路", ok=False))
                 return
             route = storage.get_route(app)
             if route == "auto":
@@ -934,7 +1029,12 @@ class NetPickerApp(TkinterDnD.Tk):
                         ip, app["exe_path"], app.get("args", []),
                         workdir=app.get("workdir") or None)
                     handle = LaunchHandle(mode="inject", proc=proc)
-            except (LauncherError, EgressUnavailable) as exc:
+            except EgressUnavailable as exc:
+                err = str(exc)
+                self._ui(lambda: card.toast(
+                    f"{err}——若放任启动，流量会静默走默认线路", ok=False))
+                return
+            except LauncherError as exc:
                 msg = str(exc)
                 self._ui(lambda: messagebox.showerror(
                     "启动失败", msg + "\n\n提示：也可尝试以管理员身份运行 "
@@ -945,12 +1045,11 @@ class NetPickerApp(TkinterDnD.Tk):
 
             def started():
                 card.set_running(idx, True)
-                if handle.mode == "proxy":
-                    detail = handle.note or f"本地代理 127.0.0.1:{handle.port}"
-                    card.toast(f"已通过 {ip}（{detail}）启动 "
-                               f"{app.get('name', '')}")
-                else:
-                    card.toast(f"已通过 {ip} 启动 {app.get('name', '')}")
+                channel = "本地代理" if handle.mode == "proxy" else "注入"
+                text = f"已通过 {channel} 启动（出口 {adapter.name}）"
+                if handle.note:
+                    text += f"——{handle.note}"
+                card.toast(text)
                 threading.Thread(target=_poll, daemon=True).start()
 
             def _poll():
