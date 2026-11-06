@@ -9,6 +9,7 @@ from unittest import mock
 from adapters import Adapter, _classify
 from monitor import estats
 from monitor.sampler import (
+    RISK_PRIORITY,
     ConnInfo,
     MonitorThread,
     NicRate,
@@ -19,6 +20,9 @@ from monitor.sampler import (
     format_rate,
     judge,
 )
+from monitor.ui import _badge_for, _filter_procs, _rogue_unbounds
+
+import theme
 
 
 def conn(lip="192.168.1.10", lport=5000, rip="1.1.1.1", rport=443,
@@ -104,6 +108,65 @@ class JudgeTest(unittest.TestCase):
         bad = conn(lip="192.168.2.20", iface="以太网 2", inn=10)
         risk, _ = judge(adapter(), (good, bad), IP_MAP, 0)
         self.assertIs(risk, RiskLevel.WRONG_IFACE_ACTIVE)
+
+
+class JudgeUnboundLineTest(unittest.TestCase):
+    """未绑定应用必须按"连接实际走哪条线"区分默认线/非默认线。"""
+
+    DEFAULT = "以太网"
+    OTHER = "以太网 2"
+
+    def test_unbound_on_default_line_is_unbound_default(self):
+        risk, note = judge(None, (conn(),), IP_MAP, 0,
+                           default_ifname=self.DEFAULT)
+        self.assertIs(risk, RiskLevel.UNBOUND_DEFAULT)
+        self.assertIn("默认线路", note)
+
+    def test_unbound_on_non_default_line_is_off_default(self):
+        usb = conn(lip="192.168.2.20", iface=self.OTHER)
+        risk, note = judge(None, (usb,), IP_MAP, 0,
+                           default_ifname=self.DEFAULT)
+        self.assertIs(risk, RiskLevel.UNBOUND_OFF_DEFAULT)
+        self.assertIn(f"非默认线路 {self.OTHER}", note)
+
+    def test_majority_non_default_wins(self):
+        conns = (conn(lip="192.168.2.20", iface=self.OTHER),
+                 conn(lip="192.168.2.20", lport=5001, iface=self.OTHER),
+                 conn())
+        risk, _ = judge(None, conns, IP_MAP, 0, default_ifname=self.DEFAULT)
+        self.assertIs(risk, RiskLevel.UNBOUND_OFF_DEFAULT)
+
+    def test_minority_non_default_conn_still_off_default(self):
+        # 浏览器这类应用可能多条连接走默认线、少数走非默认线；
+        # 只要有连接走了非默认线，就不能声称"默认线路"（否则与徽标矛盾）
+        conns = (conn(), conn(lport=5001), conn(lport=5002),
+                 conn(lip="192.168.2.20", iface=self.OTHER))
+        risk, note = judge(None, conns, IP_MAP, 0,
+                           default_ifname=self.DEFAULT)
+        self.assertIs(risk, RiskLevel.UNBOUND_OFF_DEFAULT)
+        self.assertIn(f"非默认线路 {self.OTHER}", note)
+
+    def test_tie_prefers_non_default_line(self):
+        # 平票（各一条）时必须提示"走了非默认线"，不能沉默成默认线路
+        tie = (conn(), conn(lip="192.168.2.20", iface=self.OTHER))
+        risk, note = judge(None, tie, IP_MAP, 0,
+                           default_ifname=self.DEFAULT)
+        self.assertIs(risk, RiskLevel.UNBOUND_OFF_DEFAULT)
+        self.assertIn(self.OTHER, note)
+
+    def test_missing_default_line_degrades_to_unbound_default(self):
+        usb = conn(lip="192.168.2.20", iface=self.OTHER)
+        risk, note = judge(None, (usb,), IP_MAP, 0)   # 拿不到默认线路
+        self.assertIs(risk, RiskLevel.UNBOUND_DEFAULT)
+        self.assertIn("走默认线路", note)
+
+    def test_off_default_priority_floats_above_unbound_default(self):
+        self.assertLess(RISK_PRIORITY[RiskLevel.UNBOUND_OFF_DEFAULT],
+                        RISK_PRIORITY[RiskLevel.UNBOUND_DEFAULT])
+        self.assertLess(RISK_PRIORITY[RiskLevel.WRONG_IFACE_IDLE],
+                        RISK_PRIORITY[RiskLevel.UNBOUND_OFF_DEFAULT])
+        self.assertLess(RISK_PRIORITY[RiskLevel.UNBOUND_OFF_DEFAULT],
+                        RISK_PRIORITY[RiskLevel.CANT_VERIFY_NO_IP])
 
 
 class FormatTest(unittest.TestCase):
@@ -272,6 +335,107 @@ class DefaultRouteRefreshTest(unittest.TestCase):
                              "以太网 2"):
                 thread._sample_nics({})
                 self.assertEqual(expected, thread._default_ifname)
+
+
+DEFAULT = "以太网"
+USB = "以太网 2"
+
+
+def proc(conns=(), bound="", name="demo.exe"):
+    """构造测试用进程快照（默认未绑定）。"""
+    return ProcTraffic(
+        pid=1, name=name, exe_path="C:\\" + name,
+        bound_adapter_id=("{%s}" % bound) if bound else "",
+        bound_adapter_name=bound,
+        risk=RiskLevel.UNBOUND_DEFAULT, sent_bps=0.0, recv_bps=0.0,
+        session_sent=0, session_recv=0, tcp_count=len(conns),
+        udp_count=0, conns=tuple(conns),
+    )
+
+
+class BadgeRuleTest(unittest.TestCase):
+    """徽标文案：按"连接实际走哪条线"表达，不把筛选网卡当默认路由。"""
+
+    def test_unbound_on_default_line_shows_plain_unbound(self):
+        only_default = proc((conn(iface=DEFAULT),))
+        self.assertEqual(("未绑定", theme.TEXT_FAINT),
+                         _badge_for(only_default, None, DEFAULT))
+
+    def test_unbound_filtered_by_default_line(self):
+        only_default = proc((conn(iface=DEFAULT),))
+        self.assertEqual(("未绑定·默认线", theme.TEXT_FAINT),
+                         _badge_for(only_default, DEFAULT, DEFAULT))
+
+    def test_unbound_with_non_default_conn_is_orange(self):
+        on_usb = proc((conn(lip="192.168.100.100", iface=USB),))
+        text, color = _badge_for(on_usb, None, DEFAULT)
+        self.assertEqual(f"未绑定·{USB}", text)
+        self.assertEqual(theme.RISK_COLOR["wrong_idle"], color)
+
+    def test_unbound_filtered_by_non_default_line_says_went_there(self):
+        on_usb = proc((conn(lip="192.168.100.100", iface=USB),))
+        text, color = _badge_for(on_usb, USB, DEFAULT)
+        self.assertEqual(f"未绑定·走了{USB}", text)
+        self.assertEqual(theme.RISK_COLOR["wrong_idle"], color)
+
+    def test_mixed_conns_pick_first_non_default(self):
+        mixed = proc((conn(iface=DEFAULT),
+                      conn(lip="192.168.100.100", iface=USB)))
+        self.assertEqual(f"未绑定·{USB}",
+                         _badge_for(mixed, None, DEFAULT)[0])
+
+    def test_bound_keeps_adapter_name(self):
+        bound = proc((conn(iface=DEFAULT),), bound=USB)
+        self.assertEqual((USB, theme.ACCENT),
+                         _badge_for(bound, DEFAULT, DEFAULT))
+
+    def test_virtual_iface_counts_as_non_default(self):
+        virtual = proc((conn(lip="172.20.32.1",
+                             iface="vEthernet (Default Switch)"),))
+        self.assertEqual("未绑定·vEthernet (Default Switch)",
+                         _badge_for(virtual, None, DEFAULT)[0])
+
+
+class FilterRuleTest(unittest.TestCase):
+    """筛选规则：默认线含全部未绑定；非默认线的 rogue 应用默认折叠。"""
+
+    def setUp(self):
+        self.rogue = proc((conn(lip="192.168.100.100", iface=USB),),
+                          name="rogue.exe")
+        self.default_unbound = proc((conn(iface=DEFAULT),),
+                                    name="default_unbound.exe")
+        self.bound_usb = proc(bound=USB, name="bound_usb.exe")
+        self.bound_default = proc(bound=DEFAULT, name="bound_default.exe")
+        self.procs = (self.rogue, self.default_unbound,
+                      self.bound_usb, self.bound_default)
+
+    def test_non_default_filter_excludes_rogue_unbound(self):
+        result = _filter_procs(self.procs, USB, DEFAULT)
+        self.assertEqual((self.bound_usb,), result)
+
+    def test_show_rogue_includes_unbound_rogue(self):
+        result = _filter_procs(self.procs, USB, DEFAULT, show_rogue=True)
+        self.assertIn(self.bound_usb, result)
+        self.assertIn(self.rogue, result)
+        self.assertNotIn(self.default_unbound, result)
+        self.assertNotIn(self.bound_default, result)
+
+    def test_default_filter_includes_all_unbound(self):
+        result = _filter_procs(self.procs, DEFAULT, DEFAULT)
+        self.assertIn(self.bound_default, result)
+        self.assertIn(self.default_unbound, result)
+        self.assertIn(self.rogue, result)       # 未绑定天然走默认线
+        self.assertNotIn(self.bound_usb, result)
+
+    def test_no_filter_returns_all(self):
+        self.assertEqual(tuple(self.procs),
+                         _filter_procs(self.procs, None, DEFAULT))
+
+    def test_rogue_unbounds_only_non_default_filter(self):
+        self.assertEqual((self.rogue,),
+                         _rogue_unbounds(self.procs, USB, DEFAULT))
+        self.assertEqual((), _rogue_unbounds(self.procs, DEFAULT, DEFAULT))
+        self.assertEqual((), _rogue_unbounds(self.procs, None, DEFAULT))
 
 
 if __name__ == "__main__":

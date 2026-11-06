@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app import NetPickerApp  # noqa: E402
 from monitor import RiskLevel  # noqa: E402
-from monitor.sampler import ConnInfo, ProcTraffic  # noqa: E402
-from monitor.ui import _clip  # noqa: E402
+from monitor.sampler import ConnInfo, ProcTraffic, judge  # noqa: E402
+from monitor.ui import _badge_for, _clip, _filter_procs  # noqa: E402
 import theme  # noqa: E402
 
 
@@ -23,6 +23,27 @@ def _conn(iface: str) -> ConnInfo:
                     raddr_ip="1.1.1.1", raddr_port=443, status="ESTABLISHED",
                     bytes_in=0, bytes_out=0, estats_ok=False,
                     iface_name=iface, is_loopback=False)
+
+
+def _proc(name: str, iface: str,
+          risk: RiskLevel = RiskLevel.UNBOUND_DEFAULT) -> ProcTraffic:
+    """未绑定、且有一条连接经由 `iface` 的假进程，用于徽标/筛选取证。"""
+    return ProcTraffic(pid=1, name=name, exe_path="C:\\" + name,
+                       bound_adapter_id="", bound_adapter_name="",
+                       risk=risk, sent_bps=0.0,
+                       recv_bps=0.0, session_sent=0, session_recv=0,
+                       tcp_count=1, udp_count=0, conns=(_conn(iface),))
+
+
+def _unbound_proc(name: str, ifaces, default_ifname: str) -> ProcTraffic:
+    """未绑定进程，risk 由真实 `judge()` 依据其连接算出（与采样同源）。"""
+    conns = tuple(_conn(iface) for iface in ifaces)
+    risk, _note = judge(None, conns, {}, 0, default_ifname=default_ifname)
+    return ProcTraffic(pid=1, name=name, exe_path="C:\\" + name,
+                       bound_adapter_id="", bound_adapter_name="",
+                       risk=risk, sent_bps=0.0, recv_bps=0.0,
+                       session_sent=0, session_recv=0,
+                       tcp_count=len(conns), udp_count=0, conns=conns)
 
 
 class MonitorViewSmokeTest(unittest.TestCase):
@@ -92,12 +113,11 @@ class MonitorViewSmokeTest(unittest.TestCase):
         self.assertNotIn(RiskLevel.OK.value, theme.HOLLOW_RISK)
 
     def test_05_row_diff_does_not_rebuild_when_set_stable(self):
-        """进程集合不变时不重建行。
+        """行集合与顺序都不变时，只做原位更新、不重建行。
 
-        本机其他程序随时可能新建连接（进程集合会自然变化），因此先等到
-        连续两帧进程集合一致，再断言"集合稳定 → 行键不变"，避免误报。
-        行键相等不足以证明未重绘（重绘后键内容不变），故同时断言画布
-        元素 id 稳定：整行重建必然产生新的 canvas item id。
+        本机其他程序随时可能新建/断开连接，进程集合会自然变化；风险等级
+        变化还会让行合法重排。因此只在"有序行键完全一致"的相邻两帧上
+        断言行不重建（画布元素 id 稳定），并始终校验行键与快照一致。
         """
         view = self.app.monitor_view
         self.assertTrue(self._wait_rows())
@@ -106,7 +126,6 @@ class MonitorViewSmokeTest(unittest.TestCase):
             self.fail("没有已渲染的快照可比较")
         ts = last.ts
         deadline = time.time() + 20
-        last_set = None
         last_keys = None
         last_item = None
         while time.time() < deadline:
@@ -124,19 +143,20 @@ class MonitorViewSmokeTest(unittest.TestCase):
             if snap is None:
                 self.fail("超时内未见监控视图渲染新的采样帧")
             ts = snap.ts
-            cur_set = {p.key for p in snap.procs}
             cur_keys = view._row_keys
             cur_item = view._rows.get("row0", {}).get("name")
-            if last_set is not None and cur_set == last_set:
-                self.assertEqual(last_keys, cur_keys,
-                                 "进程集合稳定时不应重建行")
-                self.assertEqual(len(snap.procs), len(cur_keys))
+            expected = tuple(f"{p.exe_path.lower()}|{p.name.lower()}|{p.pid}"
+                             for p in view._filtered(snap))
+            self.assertEqual(expected, cur_keys,
+                             "行键必须与当前渲染的快照筛选结果一致")
+            self.assertEqual(len(view._view_procs), len(cur_keys))
+            if last_keys is not None and cur_keys == last_keys:
                 self.assertEqual(
                     last_item, cur_item,
-                    "进程集合稳定时行画布元素 id 不应变化（行被重建）")
+                    "有序行键不变时行画布元素 id 不应变化（行被重建）")
                 return
-            last_set, last_keys, last_item = cur_set, cur_keys, cur_item
-        self.skipTest("采样窗口内进程集合始终在变化，无法验证增量重绘")
+            last_keys, last_item = cur_keys, cur_item
+        self.skipTest("采样窗口内行集合一直在变化，无法验证增量重绘")
 
     def test_06_switch_back_stops_sampling(self):
         self.app._toggle_view("launcher")
@@ -174,10 +194,15 @@ class MonitorViewSmokeTest(unittest.TestCase):
         self.assertTrue(view._nic_cards[nic]._selected)
         after = len(view._view_procs)
         self.assertLessEqual(after, before)
-        for proc in view._view_procs:
-            self.assertTrue(
-                proc.bound_adapter_name == nic
-                or any(c.iface_name == nic for c in proc.conns))
+        # 新语义：默认线 = 绑定到它 + 全部未绑定；非默认线 = 只含绑定到它的
+        if nic == snap.default_ifname:
+            for proc in view._view_procs:
+                self.assertIn(proc.bound_adapter_name, (nic, ""),
+                              f"{proc.name} 不应出现在默认线筛选里")
+        else:
+            for proc in view._view_procs:
+                self.assertEqual(nic, proc.bound_adapter_name,
+                                 f"{proc.name} 未绑定却混入非默认线筛选")
         view._toggle_filter(nic)
         self.app.update()
         self.assertIsNone(view._filter_nic)
@@ -257,39 +282,109 @@ class MonitorViewSmokeTest(unittest.TestCase):
         self.assertEqual(series[0], series[1], "第 1→2 个 tick 卡片宽度变化")
         self.assertEqual(series[1], series[2], "第 2→3 个 tick 卡片宽度变化")
 
-    def test_12_filter_badge_shows_default_route(self):
-        """修复 3：筛选态下未绑定行的徽标显示"默认→{网卡}"。"""
+    def test_12_filter_badge_shows_actual_route(self):
+        """徽标按"连接实际走哪条线"表达，不再把筛选网卡当成默认路由。"""
         self._ensure_monitor()
         view = self.app.monitor_view
         snap = self._wait_snapshot()
         self.assertIsNotNone(snap)
-        nic = next(iter(snap.nics))
-        proc = ProcTraffic(pid=1, name="demo.exe", exe_path=r"C:\demo.exe",
-                           bound_adapter_id="", bound_adapter_name="",
-                           risk=RiskLevel.UNBOUND_DEFAULT, sent_bps=0.0,
-                           recv_bps=0.0, session_sent=0, session_recv=0,
-                           tcp_count=1, udp_count=0, conns=(_conn(nic),))
-        view._toggle_filter(nic)
-        self.app.update()
-        try:
-            # _draw_row：走统一徽标逻辑
-            view._draw_row(0, proc, 0, 900)
-            badge_item = view._rows["row0"]["badge"]
-            expected = _clip(f"默认→{nic}", 12)
-            self.assertEqual(expected,
-                             view.list_canvas.itemcget(badge_item, "text"))
-            # _update_rows：同样一致
-            view._view_procs = (proc,)
-            view._update_rows(None)
-            self.assertEqual(expected,
-                             view.list_canvas.itemcget(badge_item, "text"))
-        finally:
-            # 恢复真实行渲染与未筛选状态
-            view._toggle_filter(None)
-            self.app.update()
-        text, color = view._badge(proc)
+        default_name = snap.default_ifname
+        self.assertTrue(default_name, "快照缺少默认线路")
+        other = next((n for n in snap.nics if n != default_name), None)
+        unbound_default = _proc("on_default.exe", default_name)
+
+        # 未筛选：只走默认线的未绑定应用 → "未绑定"
+        text, color = view._badge(unbound_default, default_name)
         self.assertEqual("未绑定", text)
         self.assertEqual(theme.TEXT_FAINT, color)
+
+        unbound_other = None
+        if other is not None:
+            unbound_other = _proc("on_usb.exe", other)
+            # 未筛选：有连接走了非默认线 → "未绑定·{other}" + 橙色
+            text, color = view._badge(unbound_other, default_name)
+            self.assertEqual(f"未绑定·{other}", text)
+            self.assertEqual(theme.RISK_COLOR["wrong_idle"], color)
+            # 真实渲染取证：canvas item 的 text 与 fill
+            view._draw_row(0, unbound_other, 0, 900, default_name)
+            item = view._rows["row0"]["badge"]
+            self.assertEqual(_clip(f"未绑定·{other}", 14),
+                             view.list_canvas.itemcget(item, "text"))
+            self.assertEqual(theme.RISK_COLOR["wrong_idle"],
+                             view.list_canvas.itemcget(item, "fill"))
+            # 筛选非默认线并展开 → "未绑定·走了{other}"
+            view._toggle_filter(other)
+            view._show_rogue_unbound = True
+            self.app.update()
+            text, color = view._badge(unbound_other, default_name)
+            self.assertEqual(f"未绑定·走了{other}", text)
+            self.assertEqual(theme.RISK_COLOR["wrong_idle"], color)
+            view._toggle_filter(None)
+            self.app.update()
+
+        # 筛选默认线：未绑定应用 = "未绑定·默认线"
+        view._toggle_filter(default_name)
+        self.app.update()
+        try:
+            text, color = view._badge(unbound_default, default_name)
+            self.assertEqual("未绑定·默认线", text)
+            self.assertEqual(theme.TEXT_FAINT, color)
+            view._draw_row(0, unbound_default, 0, 900, default_name)
+            item = view._rows["row0"]["badge"]
+            self.assertEqual("未绑定·默认线",
+                             view.list_canvas.itemcget(item, "text"))
+        finally:
+            view._toggle_filter(None)
+            self.app.update()
+
+    def test_14_rogue_unbound_folded_and_chip(self):
+        """非默认线筛选默认折叠未绑定应用；chip 文案与展开/收起、重置。"""
+        self._ensure_monitor()
+        view = self.app.monitor_view
+        snap = self._wait_snapshot()
+        default_name = snap.default_ifname
+        other = next((n for n in snap.nics if n != default_name), None)
+        if other is None:
+            self.skipTest("本机只有一张网卡，无法测试非默认线筛选")
+        view._toggle_filter(other)
+        self.app.update()
+        self.assertFalse(view._show_rogue_unbound)
+        # 折叠态：只含绑定到该网卡的应用
+        for proc in view._view_procs:
+            self.assertEqual(other, proc.bound_adapter_name,
+                             f"{proc.name} 未绑定却混入非默认线筛选")
+        rogues = view._rogue_procs(snap)
+        chip = view.rogue_lbl
+        try:
+            if not rogues:
+                self.assertEqual("", chip.winfo_manager())
+                return
+            self.assertEqual("pack", chip.winfo_manager())
+            self.assertIn(f"另有 {len(rogues)} 个未绑定应用",
+                          chip.cget("text"))
+            self.assertIn("展开", chip.cget("text"))
+            view._toggle_rogue()
+            self.app.update()
+            self.assertTrue(view._show_rogue_unbound)
+            self.assertIn("收起", chip.cget("text"))
+            names = {p.name for p in view._view_procs}
+            for rogue in rogues:
+                self.assertIn(rogue.name, names)
+            index = next(i for i, p in enumerate(view._view_procs)
+                         if p.name == rogues[0].name)
+            item = view._rows[f"row{index}"]["badge"]
+            self.assertEqual(_clip(f"未绑定·走了{other}", 14),
+                             view.list_canvas.itemcget(item, "text"))
+            self.assertEqual(theme.RISK_COLOR["wrong_idle"],
+                             view.list_canvas.itemcget(item, "fill"))
+            # 切换筛选网卡 → 展开态必须重置
+            view._toggle_filter(default_name)
+            self.app.update()
+            self.assertFalse(view._show_rogue_unbound)
+            self.assertEqual("", chip.winfo_manager())
+        finally:
+            view._toggle_filter(None)
+            self.app.update()
 
     def test_13_default_route_badge_on_nic_card(self):
         """增强：默认线路网卡卡片显示"默认路由"小标。"""
@@ -307,6 +402,135 @@ class MonitorViewSmokeTest(unittest.TestCase):
         other = next((n for n in view._nic_cards if n != default_name), None)
         if other is not None:
             self.assertFalse(view._nic_cards[other].default_lbl.winfo_manager())
+
+    def test_15_off_default_risk_column_is_solid_orange(self):
+        """未绑定但走非默认线的行：风险列 = 未绑定·非默认线，实心橙点。"""
+        self._ensure_monitor()
+        view = self.app.monitor_view
+        snap = self._wait_snapshot()
+        default_name = snap.default_ifname
+        other = next((n for n in snap.nics if n != default_name), None)
+        if other is None:
+            self.skipTest("本机只有一张网卡，无法构造非默认线场景")
+        rogue = _proc("off_default.exe", other,
+                      risk=RiskLevel.UNBOUND_OFF_DEFAULT)
+        view._draw_row(0, rogue, 0, 900, default_name)
+        items = view._rows["row0"]
+        status = view.list_canvas.itemcget(items["status"], "text")
+        color = view.list_canvas.itemcget(items["status"], "fill")
+        self.assertEqual("未绑定·非默认线", status,
+                         "风险列文案必须与徽标一致，不能写'默认线路'")
+        self.assertEqual("#ffb347", color)
+        # 实心点：HOLLOW_RISK 会画成空心（fill=""），这里必须实心
+        self.assertEqual("#ffb347",
+                         view.list_canvas.itemcget(items["dot"], "fill"),
+                         "未绑定·非默认线 必须是实心点")
+        # 清理测试画的行（行 tag 为 row0），避免干扰后续帧
+        view.list_canvas.delete("row0")
+        view._rows.pop("row0", None)
+        view._row_keys = ()
+
+    def test_16_default_filter_badge_matches_risk_column(self):
+        """筛选默认线时：有 USB 连接的未绑定行，徽标与风险列必须同为"非默认线"。"""
+        self._ensure_monitor()
+        view = self.app.monitor_view
+        snap = self._wait_snapshot()
+        default_name = snap.default_ifname
+        other = next((n for n in snap.nics if n != default_name), None)
+        if other is None:
+            self.skipTest("本机只有一张网卡，无法构造非默认线场景")
+        rogue = _unbound_proc("rogue_on_usb.exe", (default_name, other),
+                              default_name)
+        pure = _unbound_proc("pure_default.exe", (default_name,), default_name)
+        view._toggle_filter(default_name)
+        self.app.update()
+        try:
+            # 有 USB 连接 → 徽标橙色"未绑定·走了{other}"，风险列同口径
+            view._draw_row(0, rogue, 0, 900, default_name)
+            items = view._rows["row0"]
+            self.assertEqual(_clip(f"未绑定·走了{other}", 14),
+                             view.list_canvas.itemcget(items["badge"], "text"))
+            self.assertEqual("#ffb347",
+                             view.list_canvas.itemcget(items["badge"], "fill"))
+            self.assertEqual("未绑定·非默认线",
+                             view.list_canvas.itemcget(items["status"], "text"))
+            self.assertEqual("#ffb347",
+                             view.list_canvas.itemcget(items["status"], "fill"))
+            # 只在默认线 → 徽标仍灰"未绑定·默认线"，风险列"默认线路"
+            view._draw_row(1, pure, 42, 900, default_name)
+            items = view._rows["row1"]
+            self.assertEqual("未绑定·默认线",
+                             view.list_canvas.itemcget(items["badge"], "text"))
+            self.assertEqual("#5c6570",
+                             view.list_canvas.itemcget(items["badge"], "fill"))
+            self.assertEqual("默认线路",
+                             view.list_canvas.itemcget(items["status"], "text"))
+            self.assertEqual("#8ea6c8",
+                             view.list_canvas.itemcget(items["status"], "fill"))
+        finally:
+            view._toggle_filter(None)
+            self.app.update()
+
+    def test_17_badge_never_contradicts_risk_level(self):
+        """不变量：徽标灰色 ⇔ risk 不是 off_default；徽标橙"走了*" ⇔ risk 不是 unbound_default。"""
+        self._ensure_monitor()
+        view = self.app.monitor_view
+        snap = self._wait_snapshot()
+        default_name = snap.default_ifname
+        other = next((n for n in snap.nics if n != default_name), None)
+        if other is None:
+            self.skipTest("本机只有一张网卡，无法构造非默认线场景")
+        virtual = next((n for n in snap.nics
+                        if n not in (default_name, other)), other)
+        probes = (
+            _unbound_proc("p_default.exe", (default_name,), default_name),
+            _unbound_proc("p_usb.exe", (other,), default_name),
+            _unbound_proc("p_mixed.exe", (default_name, default_name, other),
+                          default_name),
+            _unbound_proc("p_virtual.exe", (virtual,), default_name),
+        )
+        original_filter = view._filter_nic
+        try:
+            for nic in (None, default_name, other):
+                # 只检查该筛选态下真实会出现在列表里的行
+                visible = [p for p in _filter_procs(probes, nic, default_name,
+                                                    show_rogue=True)
+                           if not p.bound_adapter_name]
+                self.assertTrue(visible, f"nic={nic} 没有可用于校验的未绑定进程")
+                view._filter_nic = nic      # 让视图处在被测的筛选态
+                for proc in visible:
+                    self._assert_badge_matches_risk(view, proc, nic,
+                                                    default_name)
+            # 同一帧真实快照也过一遍（只看未绑定行）
+            for nic in (None, default_name, other):
+                view._filter_nic = nic
+                for proc in _filter_procs(snap.procs, nic, default_name,
+                                          show_rogue=True):
+                    if proc.bound_adapter_name:
+                        continue
+                    self._assert_badge_matches_risk(view, proc, nic,
+                                                    default_name)
+        finally:
+            view._filter_nic = original_filter
+
+    def _assert_badge_matches_risk(self, view, proc, nic, default_name):
+        """单个进程：徽标颜色与 risk 等级不得互相矛盾。"""
+        gray = theme.TEXT_FAINT
+        orange = theme.RISK_COLOR["wrong_idle"]
+        text, color = view._badge(proc, default_name)
+        self.assertEqual(_badge_for(proc, nic, default_name), (text, color),
+                         "MonitorView._badge 必须与 _badge_for 同源")
+        # 1) 灰徽标（未绑定 / 未绑定·默认线）不得配 off_default
+        if color == gray:
+            self.assertIn(text, ("未绑定", "未绑定·默认线"))
+            self.assertIsNot(
+                proc.risk, RiskLevel.UNBOUND_OFF_DEFAULT,
+                f"[nic={nic}] {proc.name} 灰徽标 '{text}' 却是 off_default")
+        # 2) 橙"走了*"徽标不得配 unbound_default
+        if color == orange and text.startswith("未绑定·走了"):
+            self.assertIsNot(
+                proc.risk, RiskLevel.UNBOUND_DEFAULT,
+                f"[nic={nic}] {proc.name} 橙徽标 '{text}' 却是 unbound_default")
 
 
 if __name__ == "__main__":

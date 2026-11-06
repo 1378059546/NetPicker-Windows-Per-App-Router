@@ -179,6 +179,9 @@ class MonitorView(tk.Frame):
         self._last_snap = None
         self._filter_nic = None      # 点击网卡卡片后的筛选条件
         self._view_procs = ()        # 当前渲染（可能已筛选）的进程
+        # 非默认线筛选时，"未绑定但确有连接走这条线"的应用默认折叠，
+        # 用户点提示 chip 后才并入列表。
+        self._show_rogue_unbound = False
 
         self._build()
 
@@ -209,6 +212,11 @@ class MonitorView(tk.Frame):
             fg=theme.ACCENT, cursor="hand2")
         self.filter_lbl.pack(side="left", padx=(8, 0))
         self.filter_lbl.bind("<Button-1>", lambda e: self._toggle_filter(None))
+        # 展开/收起"未绑定但走这条线"应用的提示 chip（无折叠项时隐藏）
+        self.rogue_lbl = tk.Label(
+            head, text="", font=theme.FONT_TINY, bg=theme.BG,
+            fg=theme.RISK_COLOR["wrong_idle"], cursor="hand2")
+        self.rogue_lbl.bind("<Button-1>", lambda e: self._toggle_rogue())
         self.summary_lbl = tk.Label(head, text="", font=theme.FONT_TINY,
                                     bg=theme.BG, fg=theme.TEXT_FAINT)
         self.summary_lbl.pack(side="right")
@@ -271,14 +279,24 @@ class MonitorView(tk.Frame):
         self._render_banner(snap)
         self._render_nics(snap)
         self._render_rows(snap)
+        self.summary_lbl.config(text=self._summary_text(snap))
+
+    def _summary_text(self, snap: SampleSnapshot) -> str:
+        """顶部统计文案（筛选态附带折叠/展开的未绑定应用数量）。"""
         shown = len(self._view_procs)
-        scope = (f"筛选 {shown} / 共 {snap.proc_count} 个应用"
-                 if self._filter_nic else f"{snap.proc_count} 个应用")
-        self.summary_lbl.config(
-            text=f"{scope} · {snap.conn_count} 条连接 · 异常 {snap.alert_count}"
-                 f" · 合计 ↓ {format_rate(snap.total_recv_bps)}"
-                 f" ↑ {format_rate(snap.total_sent_bps)}"
-                 f" · 默认 {snap.default_ifname or '—'}")
+        if self._filter_nic:
+            scope = f"筛选 {shown} / 共 {snap.proc_count} 个应用"
+            rogues = self._rogue_procs(snap)
+            if rogues:
+                state = "已展开" if self._show_rogue_unbound else "已折叠"
+                scope += f" · 未绑定走这条线 {len(rogues)} 个{state}"
+        else:
+            scope = f"{snap.proc_count} 个应用"
+        return (f"{scope} · {snap.conn_count} 条连接"
+                f" · 异常 {snap.alert_count}"
+                f" · 合计 ↓ {format_rate(snap.total_recv_bps)}"
+                f" ↑ {format_rate(snap.total_sent_bps)}"
+                f" · 默认 {snap.default_ifname or '—'}")
 
     def _render_banner(self, snap: SampleSnapshot) -> None:
         if not snap.alerts:
@@ -325,6 +343,8 @@ class MonitorView(tk.Frame):
                                                    uniform="niccards")
         if self._filter_nic and self._filter_nic not in self._nic_cards:
             self._filter_nic = None
+            self._show_rogue_unbound = False
+            self.rogue_lbl.pack_forget()
         for name, card in self._nic_cards.items():
             nic = snap.nics.get(name)
             if nic:
@@ -332,32 +352,63 @@ class MonitorView(tk.Frame):
             card.set_selected(name == self._filter_nic)
 
     def _filtered(self, snap: SampleSnapshot) -> tuple:
-        """按选中的网卡筛选：绑定的、或当前有连接经由该网卡的应用。"""
-        if not self._filter_nic:
-            return snap.procs
-        nic = self._filter_nic
-        result = []
-        for proc in snap.procs:
-            if proc.bound_adapter_name == nic:
-                result.append(proc)
-            elif any(c.iface_name == nic for c in proc.conns):
-                result.append(proc)
-        return tuple(result)
+        """按选中的网卡筛选（规则见 `_filter_procs`）。
+
+        默认线：绑定到它的 + 所有未绑定应用（未绑定天然走默认线）；
+        非默认线：只列绑定到它的应用，未绑定但确有连接走这条线的应用
+        由 `_show_rogue_unbound` 控制是否并入。
+        """
+        return _filter_procs(snap.procs, self._filter_nic,
+                             snap.default_ifname, self._show_rogue_unbound)
 
     def _toggle_filter(self, name) -> None:
         """点击网卡卡片筛选；再次点击同一张或点筛选标签可取消。"""
         self._filter_nic = None if name in (None, self._filter_nic) else name
+        self._show_rogue_unbound = False   # 换筛选网卡必须重置展开态
         label = "全部应用" if not self._filter_nic else \
             f"筛选：{self._filter_nic} ✕"
         self.filter_lbl.config(text=label)
         self._row_keys = ()
         if self._last_snap is not None:
             self._redraw_rows(self._last_snap)
+            self._sync_rogue_chip(self._last_snap)
             for nic_name, card in self._nic_cards.items():
                 card.set_selected(nic_name == self._filter_nic)
 
+    def _rogue_procs(self, snap: SampleSnapshot) -> tuple:
+        """当前筛选下被折叠的"未绑定但走这条线"的应用。"""
+        return _rogue_unbounds(snap.procs, self._filter_nic,
+                               snap.default_ifname)
+
+    def _sync_rogue_chip(self, snap: SampleSnapshot) -> None:
+        """刷新提示 chip：有折叠项才显示，文案带数量与当前展开状态。"""
+        rogues = self._rogue_procs(snap)
+        if not rogues:
+            self.rogue_lbl.pack_forget()
+            return
+        action = "收起" if self._show_rogue_unbound else "展开"
+        self.rogue_lbl.config(
+            text=f"⚠ 另有 {len(rogues)} 个未绑定应用有连接走这条线 {action}")
+        if not self.rogue_lbl.winfo_manager():
+            self.rogue_lbl.pack(side="left", padx=(8, 0))
+
+    def _toggle_rogue(self) -> None:
+        """展开/收起"未绑定但走这条线"的应用（仅非默认线筛选下有意义）。"""
+        if not self._filter_nic or self._last_snap is None:
+            return
+        self._show_rogue_unbound = not self._show_rogue_unbound
+        self._row_keys = ()
+        self._redraw_rows(self._last_snap)
+        self._sync_rogue_chip(self._last_snap)
+        self._render_summary_only(self._last_snap)
+
+    def _render_summary_only(self, snap: SampleSnapshot) -> None:
+        """仅刷新顶部统计文案（展开/收起后行数变化，不必整帧重绘）。"""
+        self.summary_lbl.config(text=self._summary_text(snap))
+
     def _render_rows(self, snap: SampleSnapshot) -> None:
         self._view_procs = self._filtered(snap)
+        self._sync_rogue_chip(snap)
         keys = tuple(f"{p.exe_path.lower()}|{p.name.lower()}|{p.pid}"
                      for p in self._view_procs)
         if keys != self._row_keys:
@@ -388,22 +439,18 @@ class MonitorView(tk.Frame):
         width = self._row_width()
         for index, proc in enumerate(procs):
             y0 = index * theme.MON_ROW_H
-            self._draw_row(index, proc, y0, width)
+            self._draw_row(index, proc, y0, width, snap.default_ifname)
 
-    def _badge(self, proc: ProcTraffic) -> tuple:
+    def _badge(self, proc: ProcTraffic, default_ifname: str) -> tuple:
         """行内线路徽标的 (文本, 颜色)，_draw_row 与 _update_rows 共用。
 
-        筛选态下未绑定但连接经由所选网卡的行，徽标改为"默认→{网卡}"，
-        直接回答"为什么这个未绑定的应用出现在这条线的筛选里"。
+        如实表达"这条应用的连接实际走了哪条线"（规则见 `_badge_for`），
+        避免把"当前筛选的网卡"误当成默认路由。
         """
-        if proc.bound_adapter_name:
-            return proc.bound_adapter_name, theme.ACCENT
-        if self._filter_nic:
-            return f"默认→{self._filter_nic}", theme.ACCENT
-        return "未绑定", theme.TEXT_FAINT
+        return _badge_for(proc, self._filter_nic, default_ifname)
 
     def _draw_row(self, index: int, proc: ProcTraffic, y0: int,
-                  width: int) -> None:
+                  width: int, default_ifname: str = "") -> None:
         tag = f"row{index}"
         risk = proc.risk.value
         color = theme.RISK_COLOR.get(risk, theme.TEXT_DIM)
@@ -438,9 +485,9 @@ class MonitorView(tk.Frame):
             42, y0 + 21, text=_clip(proc.name, 22), anchor="w",
             font=theme.FONT_BTN_BIG, fill=theme.TEXT, tags=(tag, "row"))
 
-        badge, badge_color = self._badge(proc)
+        badge, badge_color = self._badge(proc, default_ifname)
         items["badge"] = self.list_canvas.create_text(
-            210, y0 + 21, text=_clip(badge, 12), anchor="w",
+            210, y0 + 21, text=_clip(badge, 14), anchor="w",
             font=theme.FONT_TINY, fill=badge_color, tags=(tag, "row"))
 
         items["rate"] = self.list_canvas.create_text(
@@ -488,9 +535,9 @@ class MonitorView(tk.Frame):
             color = theme.RISK_COLOR.get(risk, theme.TEXT_DIM)
             self.list_canvas.itemconfigure(
                 items["name"], text=_clip(proc.name, 22))
-            badge, badge_color = self._badge(proc)
+            badge, badge_color = self._badge(proc, snap.default_ifname)
             self.list_canvas.itemconfigure(
-                items["badge"], text=_clip(badge, 12), fill=badge_color)
+                items["badge"], text=_clip(badge, 14), fill=badge_color)
             self.list_canvas.itemconfigure(
                 items["rate"], text=_rate_text(proc))
             self.list_canvas.itemconfigure(
@@ -620,6 +667,76 @@ class MonitorView(tk.Frame):
 
     def on_hide(self) -> None:
         self.stop()
+
+
+def _first_non_default_iface(proc: ProcTraffic, default_ifname: str) -> str:
+    """进程连接里第一条走非默认线路的网卡名（无则空串）。"""
+    for conn in proc.conns:
+        if conn.iface_name and conn.iface_name != default_ifname:
+            return conn.iface_name
+    return ""
+
+
+def _badge_for(proc: ProcTraffic, filter_nic, default_ifname: str) -> tuple:
+    """线路徽标的 (文本, 颜色)：按"连接实际走哪条线"表达，不猜默认路由。
+
+    口径与 `sampler.judge()` 严格一致 —— **存在任一非默认线连接即成立**
+    （不看连接数量多数），否则同一行的徽标与风险列会自相矛盾。
+
+    - 已绑定 → 绑定的网卡名（蓝色强调）；
+    - 未绑定，筛选默认线但有连接走非默认线 → "未绑定·走了{网卡}"（橙）；
+    - 未绑定，筛选默认线且只在默认线 → "未绑定·默认线"（灰）；
+    - 未绑定，筛选非默认线（展开态可见）→ "未绑定·走了{网卡}"（橙）；
+    - 未绑定，无筛选但存在连接走非默认网卡 → "未绑定·{网卡}"（橙）；
+    - 未绑定，其余 → "未绑定"（灰）。
+    """
+    if proc.bound_adapter_name:
+        return proc.bound_adapter_name, theme.ACCENT
+    if filter_nic:
+        if filter_nic == default_ifname:
+            rogue = _first_non_default_iface(proc, default_ifname)
+            if rogue:
+                return (f"未绑定·走了{rogue}",
+                        theme.RISK_COLOR["wrong_idle"])
+            return "未绑定·默认线", theme.TEXT_FAINT
+        return (f"未绑定·走了{filter_nic}",
+                theme.RISK_COLOR["wrong_idle"])
+    rogue = _first_non_default_iface(proc, default_ifname)
+    if rogue:
+        return f"未绑定·{rogue}", theme.RISK_COLOR["wrong_idle"]
+    return "未绑定", theme.TEXT_FAINT
+
+
+def _rogue_unbounds(procs, filter_nic, default_ifname: str) -> tuple:
+    """未绑定、但确有连接走 `filter_nic`（非默认线）的应用。"""
+    if not filter_nic or filter_nic == default_ifname:
+        return ()
+    return tuple(
+        proc for proc in procs
+        if not proc.bound_adapter_name
+        and any(conn.iface_name == filter_nic for conn in proc.conns))
+
+
+def _filter_procs(procs, filter_nic, default_ifname: str,
+                  show_rogue: bool = False) -> tuple:
+    """按网卡筛选应用集合（纯函数，便于单测）。
+
+    默认线：绑定到它的 + 所有未绑定应用（未绑定天然走默认线）。
+    非默认线：只列绑定到它的应用；`show_rogue` 为真时并入
+    "未绑定但确有连接走这条线"的应用。
+    """
+    if not filter_nic:
+        return tuple(procs)
+    if filter_nic == default_ifname:
+        return tuple(
+            proc for proc in procs
+            if proc.bound_adapter_name == filter_nic
+            or not proc.bound_adapter_name)
+    result = [proc for proc in procs
+              if proc.bound_adapter_name == filter_nic]
+    if show_rogue:
+        result.extend(_rogue_unbounds(procs, filter_nic, default_ifname))
+    return tuple(result)
 
 
 def _clip(text: str, limit: int) -> str:

@@ -26,6 +26,7 @@ class RiskLevel(str, Enum):
     WRONG_IFACE_ACTIVE = "wrong_active"         # 走错线且有真实流量（严重）
     WRONG_IFACE_IDLE = "wrong_idle"             # 走错线但无字节流动（警告）
     UNBOUND_DEFAULT = "unbound_default"         # 未绑定，走系统默认线路
+    UNBOUND_OFF_DEFAULT = "unbound_off_default"  # 未绑定，但流量走了非默认线路
     UDP_UNVERIFIED = "udp_unverified"           # 仅 UDP，无法验证
     CANT_VERIFY_NO_IP = "cant_verify_no_ip"     # 绑定网卡无 IPv4
     CANT_VERIFY_NOT_RUNNING = "not_running"     # 已绑定但无网络活动
@@ -38,6 +39,7 @@ RISK_PRIORITY = {
     RiskLevel.WRONG_IFACE_ACTIVE: 0,
     RiskLevel.WRONG_IFACE_IDLE: 1,
     RiskLevel.UDP_UNVERIFIED: 2,
+    RiskLevel.UNBOUND_OFF_DEFAULT: 2.5,   # 未绑定却走非默认线：需上浮提醒
     RiskLevel.CANT_VERIFY_NO_IP: 3,
     RiskLevel.CANT_VERIFY_NO_ADMIN: 4,
     RiskLevel.UNBOUND_DEFAULT: 5,
@@ -212,8 +214,13 @@ def _is_loopback(ip: str) -> bool:
 
 
 def judge(bound: Adapter | None, conns: tuple, ip2iface: dict,
-          estats_mode: int) -> tuple:
-    """按设计文档 §4 规则表判定单进程风险，返回 (RiskLevel, note)。"""
+          estats_mode: int, default_ifname: str = "") -> tuple:
+    """按设计文档 §4 规则表判定单进程风险，返回 (RiskLevel, note)。
+
+    `default_ifname` 是当前系统默认线路的网卡名：未绑定应用的判定需要它
+    区分"确实只走默认线"与"有连接走了非默认线"；为空时退化为旧的
+    UNBOUND_DEFAULT 结论（拿不到默认线路就无法区分）。
+    """
     live = [c for c in conns if not _is_loopback(c.laddr_ip)]
     if not live:
         if conns:
@@ -225,7 +232,17 @@ def judge(bound: Adapter | None, conns: tuple, ip2iface: dict,
 
     if bound is None:
         names = [c.iface_name for c in live if c.iface_name]
-        iface = max(set(names), key=names.count) if names else ""
+        # 只要有任何一条连接走了非默认线，就不能声称"默认线路"——否则与本行
+        # 线路徽标"未绑定·{网卡}"自相矛盾（浏览器这类应用常同时有两条线的
+        # 连接，按"多数"判定会把走了 USB 的应用说成默认线路）。
+        # note 里报告出现次数最多的那条非默认网卡，平票按名称稳定排序。
+        off = [n for n in names if default_ifname and n != default_ifname]
+        if off:
+            iface = sorted(off, key=lambda n: (-names.count(n), n))[0]
+            return (RiskLevel.UNBOUND_OFF_DEFAULT,
+                    f"未绑定 · 走了非默认线路 {iface}")
+        iface = sorted(names, key=lambda n: (-names.count(n), n))[0] \
+            if names else ""
         note = f"未绑定 · 走默认线路 {iface}" if iface else "未绑定 · 默认线路"
         return RiskLevel.UNBOUND_DEFAULT, note
 
@@ -599,7 +616,8 @@ class MonitorThread(threading.Thread):
             lower = exe.lower()
             bound = bindings.get(lower) or bindings.get(lower.rsplit("\\", 1)[-1])
         risk, note = judge(bound, tuple(item["conns"]), ip2iface,
-                           self._estats_mode)
+                           self._estats_mode,
+                           default_ifname=self._default_ifname)
 
         session = self._session.setdefault(proc_key, [0, 0])
         session[0] += item["sent"]
