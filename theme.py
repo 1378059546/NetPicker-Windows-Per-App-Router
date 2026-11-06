@@ -14,6 +14,13 @@ TEXT_FAINT = "#5c6570"      # 弱提示文字
 DANGER = "#ff6b6b"          # 错误提示色
 TOOLTIP_BG = "#0f1115"      # 提示气泡背景
 
+# ---- 自绘标题栏 ----
+TITLEBAR_BG = "#14161a"     # 标题栏背景（与窗口背景一体化）
+TITLEBAR_BTN_BG = "#14161a"      # 标题栏按钮默认背景
+TITLEBAR_BTN_HOVER = "#2a3140"   # 标题栏按钮悬停背景
+TITLEBAR_CLOSE_HOVER = "#e81123"  # 关闭按钮悬停背景（系统红）
+TITLEBAR_H_PT = 30          # 标题栏高度（磅），按 tk scaling 换算像素
+
 # ---- 网卡类型徽标（背景色, 文字色） ----
 BADGE = {
     "wired": ("#2f6df0", "#eaf1ff"),

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -11,6 +12,7 @@ from tkinter import filedialog, messagebox
 
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
+import chrome
 import storage
 import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
@@ -437,14 +439,61 @@ class NetPickerApp(TkinterDnD.Tk):
         self.monitor_thread = None
         self._view_buttons = {}
         self._ui_queue = queue.Queue()
+        self._frameless_hwnd = None
 
+        self._build_titlebar()
         self._build_header()
         self._build_body()
         self.bind_all("<MouseWheel>", self._on_wheel)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._pump_ui_queue()
+        # 窗口映射后再去掉系统标题栏（保留句柄与任务栏行为）
+        self.after(60, self._apply_frameless_chrome)
 
         self.refresh()
+
+    # ---- 无边框窗口（自绘标题栏） ----
+
+    def _apply_frameless_chrome(self) -> None:
+        """去掉系统标题栏与 Win11 焦点边框，保留缩放边框/任务栏行为。
+
+        非 Windows 或 ctypes 失败时静默降级为原生标题栏。
+        """
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = chrome.get_toplevel_hwnd(self)
+            chrome.apply_frameless(hwnd)
+            self._frameless_hwnd = hwnd
+        except Exception:
+            self._frameless_hwnd = None
+
+    def _on_titlebar_press(self, event) -> None:
+        """标题栏空白处按下 → 交给系统做原生拖动（贴边分屏等）。"""
+        if self._frameless_hwnd and event.widget in (
+                self.titlebar, self._titlebar_left,
+                getattr(self, "tb_title", None), getattr(self, "tb_sub", None)):
+            chrome.begin_drag_move(self._frameless_hwnd)
+
+    def _on_titlebar_double(self, event) -> None:
+        self._toggle_maximize()
+
+    def _toggle_maximize(self) -> None:
+        try:
+            if self.state() == "zoomed":
+                self.state("normal")
+            else:
+                self.state("zoomed")
+        except tk.TclError:
+            pass
+        self._update_max_button()
+
+    def _update_max_button(self) -> None:
+        try:
+            zoomed = self.state() == "zoomed"
+        except tk.TclError:
+            zoomed = False
+        self._max_btn.configure(text="❐" if zoomed else "□")
 
     # ---- 线程 → 主线程的任务队列（避免后台线程直接调用 tkinter） ----
 
@@ -469,50 +518,94 @@ class NetPickerApp(TkinterDnD.Tk):
 
     # ---- 界面搭建 ----
 
+    def _build_titlebar(self) -> None:
+        """自绘标题栏：左侧标题，右侧视图切换与窗口控制按钮。"""
+        scaling = float(self.tk.call("tk", "scaling"))
+        self._titlebar_h = max(32, round(theme.TITLEBAR_H_PT * scaling))
+        tb = tk.Frame(self, bg=theme.TITLEBAR_BG, height=self._titlebar_h)
+        tb.pack(fill="x")
+        tb.pack_propagate(False)
+        self.titlebar = tb
+
+        left = tk.Frame(tb, bg=theme.TITLEBAR_BG)
+        left.pack(side="left", padx=(14, 0))
+        self._titlebar_left = left
+        self.tb_title = tk.Label(left, text="NetPicker", font=theme.FONT_TITLE,
+                                 bg=theme.TITLEBAR_BG, fg=theme.TEXT)
+        self.tb_title.pack(side="left")
+        self.tb_sub = tk.Label(left, text="· 按网卡启动应用",
+                               font=theme.FONT_SUB, bg=theme.TITLEBAR_BG,
+                               fg=theme.TEXT_DIM)
+        self.tb_sub.pack(side="left", padx=(8, 0))
+
+        # 只有标题栏空白处可拖；按钮/控件不受影响
+        for w in (tb, left, self.tb_title, self.tb_sub):
+            w.bind("<ButtonPress-1>", self._on_titlebar_press)
+            w.bind("<Double-Button-1>", self._on_titlebar_double)
+
+        btns = tk.Frame(tb, bg=theme.TITLEBAR_BG)
+        btns.pack(side="right", padx=(0, 4))
+
+        def flat_btn(text, cmd, hover_bg, padx=12, pady=4,
+                     base_bg=theme.TITLEBAR_BTN_BG, font=theme.FONT_BTN):
+            b = tk.Button(btns, text=text, font=font, bd=0, cursor="hand2",
+                          bg=base_bg, fg=theme.TEXT, activebackground=hover_bg,
+                          activeforeground=theme.TEXT, padx=padx, pady=pady,
+                          command=cmd)
+            b.bind("<Enter>", lambda e, w=b, c=hover_bg: w.configure(bg=c))
+            b.bind("<Leave>", lambda e, w=b, c=base_bg: w.configure(bg=c))
+            return b
+
+        refresh_btn = flat_btn("↻ 刷新网卡", self.refresh,
+                               theme.TITLEBAR_BTN_HOVER, padx=14, pady=6,
+                               font=theme.FONT_BTN_BIG)
+        refresh_btn.pack(side="left", padx=(0, 10))
+
+        for key, label in (("launcher", "启动器"), ("monitor", "流量监控")):
+            btn = tk.Button(
+                btns, text=label, font=theme.FONT_BTN, bd=0, cursor="hand2",
+                padx=12, pady=5, command=lambda k=key: self._toggle_view(k),
+            )
+            btn.pack(side="left", padx=(0, 6))
+            btn.bind("<Enter>",
+                     lambda e, b=btn: b.configure(bg=theme.TITLEBAR_BTN_HOVER))
+            btn.bind("<Leave>", lambda e, b=btn: self._paint_view_buttons())
+            self._view_buttons[key] = btn
+        self._paint_view_buttons()
+
+        self._min_btn = flat_btn("—", self.iconify,
+                                 theme.TITLEBAR_BTN_HOVER, padx=12, pady=6)
+        self._min_btn.pack(side="left", padx=(6, 0))
+
+        self._max_btn = flat_btn("□", self._toggle_maximize,
+                                 theme.TITLEBAR_BTN_HOVER, padx=12, pady=6)
+        self._max_btn.pack(side="left", padx=(2, 0))
+
+        close_btn = flat_btn("✕", self._on_close,
+                             theme.TITLEBAR_CLOSE_HOVER, padx=14, pady=6)
+        close_btn.bind("<Enter>",
+                       lambda e, w=close_btn: w.configure(
+                           bg=theme.TITLEBAR_CLOSE_HOVER, fg="#ffffff"))
+        close_btn.bind("<Leave>",
+                       lambda e, w=close_btn: w.configure(
+                           bg=theme.TITLEBAR_BTN_BG, fg=theme.TEXT))
+        close_btn.pack(side="left", padx=(2, 0))
+
     def _build_header(self) -> None:
         header = tk.Frame(self, bg=theme.BG)
         self.header_frame = header
         header.pack(fill="x", padx=20, pady=(16, 8))
 
-        left = tk.Frame(header, bg=theme.BG)
-        left.pack(side="left")
-        tk.Label(left, text="NetPicker", font=theme.FONT_TITLE,
-                 bg=theme.BG, fg=theme.TEXT).pack(anchor="w")
-        tk.Label(left, text="把应用图标拖到网卡卡片上，点击图标即从该网卡启动",
-                 font=theme.FONT_SUB, bg=theme.BG,
-                 fg=theme.TEXT_DIM).pack(anchor="w")
-
         self.status_var = tk.StringVar(value="正在枚举网卡…")
         tk.Label(header, textvariable=self.status_var, font=theme.FONT_STATUS,
                  bg=theme.BG, fg=theme.TEXT_DIM).pack(side="right", padx=12)
-
-        # 视图切换（最右侧）
-        switch = tk.Frame(header, bg=theme.BG)
-        switch.pack(side="right", padx=(10, 0))
-        for key, label in (("launcher", "启动器"), ("monitor", "流量监控")):
-            btn = tk.Button(
-                switch, text=label, font=theme.FONT_BTN, bd=0, cursor="hand2",
-                padx=12, pady=5,
-                command=lambda k=key: self._toggle_view(k),
-            )
-            btn.pack(side="left", padx=(0, 6))
-            self._view_buttons[key] = btn
-        self._paint_view_buttons()
-
-        refresh_btn = tk.Button(
-            header, text="↻ 刷新网卡", font=theme.FONT_BTN_BIG, bd=0,
-            cursor="hand2", bg="#2a3140", fg=theme.TEXT,
-            activebackground="#343d4d", activeforeground=theme.TEXT,
-            padx=14, pady=6, command=self.refresh,
-        )
-        refresh_btn.pack(side="right", padx=(0, 8))
 
     def _paint_view_buttons(self) -> None:
         """当前视图按钮高亮，其余保持低对比。"""
         for key, btn in self._view_buttons.items():
             active = key == self.current_view
             btn.configure(
-                bg="#2a3140" if active else theme.BG,
+                bg="#2a3140" if active else theme.TITLEBAR_BTN_BG,
                 fg=theme.TEXT if active else theme.TEXT_DIM,
                 activebackground="#343d4d", activeforeground=theme.TEXT,
             )
@@ -569,8 +662,9 @@ class NetPickerApp(TkinterDnD.Tk):
         card_h = max((c.winfo_reqheight() for c in self.cards.values()),
                      default=0)
         header_h = self.header_frame.winfo_reqheight()
-        # 头部 pady(16,8) + 画布内偏移 14 + 每行卡片+pady + 底部 20px 内边距
-        need = header_h + 24 + 14 + rows * (card_h + self.CARD_GAP) + 20 + 6
+        # 标题栏 + 头部 pady(16,8) + 画布内偏移 14 + 每行卡片+pady + 底部 20px 内边距
+        need = self._titlebar_h + header_h + 24 + 14 \
+            + rows * (card_h + self.CARD_GAP) + 20 + 6
         need = min(need, int(self.winfo_screenheight() * 0.9))
         if need > self.winfo_height() + 4:
             win_w = self.winfo_width() if self.winfo_width() > 1 else 980
