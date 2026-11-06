@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# 构建产物
+build/
+dist/
+*.spec
+
+# 本地/临时文件
+*.bak
+*.bak_*
+*.tmp
+*.log
+config.json

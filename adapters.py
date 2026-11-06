@@ -1,0 +1,154 @@
+"""网卡枚举模块。
+
+使用 PowerShell Get-NetAdapter 获取网卡 GUID / 描述 / 状态（稳定标识），
+使用 psutil 获取各网卡 IPv4 地址；PowerShell 不可用时回退为纯 psutil
+（此时以网卡名称作为标识）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+from dataclasses import dataclass
+
+import psutil
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+# 已连接优先排序时的类型权重
+_KIND_ORDER = {"wired": 0, "usb": 1, "wifi": 2, "other": 3, "virtual": 4}
+
+
+@dataclass
+class Adapter:
+    """一张网卡的信息。"""
+
+    id: str            # 稳定标识：InterfaceGuid（缺失时回退为名称）
+    name: str          # 友好名称，如 "以太网"
+    description: str   # 硬件描述
+    ip: str            # 主 IPv4 地址
+    status: str        # "Up" / "Down" / 其他
+    kind: str          # wired / wifi / usb / virtual / other
+
+    @property
+    def is_up(self) -> bool:
+        """网卡是否处于已连接状态。"""
+        return self.status.lower() in ("up", "connected")
+
+
+def _ps_adapters(timeout: int = 10) -> dict:
+    """通过 PowerShell 查询网卡元数据，返回 {名称: 元数据dict}。
+
+    失败时返回空 dict，由调用方回退到纯 psutil 方案。
+    """
+    script = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "Get-NetAdapter | Select-Object Name,InterfaceDescription,"
+        "InterfaceGuid,Status | ConvertTo-Json -Compress"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    data = json.loads(proc.stdout or "[]")
+    if isinstance(data, dict):
+        data = [data]
+    result: dict = {}
+    for item in data:
+        if isinstance(item, dict) and item.get("Name"):
+            result[str(item["Name"])] = item
+    return result
+
+
+def _classify(name: str, description: str) -> str:
+    """根据名称与描述推断网卡连接类型（统一转小写后匹配，大小写不敏感）。"""
+    text = f"{name} {description}".lower()
+    # 虚拟类关键字优先判断（如 "Microsoft Wi-Fi Direct Virtual Adapter"）
+    virtual_keys = (
+        "hyper-v", "vethernet", "vmware", "virtualbox", "virtual",
+        "loopback", "tap adapter", "tap-windows", "tun", "wsl", "vpn",
+        "teredo", "isatap", "bluetooth", "wi-fi direct",
+    )
+    if any(k in text for k in virtual_keys):
+        return "virtual"
+    if any(k in text for k in ("wi-fi", "wifi", "wlan", "802.11", "无线")):
+        return "wifi"
+    # USB 类：USB 网卡及手机 USB 共享（Remote NDIS / RNDIS）
+    if "usb" in text or "rndis" in text or "remote ndis" in text:
+        return "usb"
+    return "wired"
+
+
+def _ipv4_of(name: str) -> tuple:
+    """按名称查 IPv4 地址，返回 (主地址, 全部地址列表)。优先非 APIPA 地址。"""
+    addrs = psutil.net_if_addrs().get(name, [])
+    ips = [
+        a.address for a in addrs
+        if a.family == socket.AF_INET and not a.address.startswith("127.")
+    ]
+    if not ips:
+        return "", []
+    primary = next((ip for ip in ips if not ip.startswith("169.254.")), ips[0])
+    return primary, ips
+
+
+def enumerate_adapters(timeout: int = 10) -> list:
+    """枚举本机所有有 IPv4 地址的非回环网卡，已连接的排在前面。"""
+    try:
+        meta_map = _ps_adapters(timeout)
+    except Exception:
+        meta_map = {}
+
+    stats = {}
+    try:
+        stats = psutil.net_if_stats()
+    except Exception:
+        pass
+
+    result: list = []
+    for name, _addrs in psutil.net_if_addrs().items():
+        if "loopback" in name.lower():
+            continue
+        ip, _ips = _ipv4_of(name)
+        if not ip:
+            continue  # 未启用 IPv4 的接口直接跳过
+        meta = meta_map.get(name, {})
+        description = str(meta.get("InterfaceDescription") or "")
+        guid = str(meta.get("InterfaceGuid") or "")
+        if meta.get("Status"):
+            status = str(meta["Status"])
+        else:
+            st = stats.get(name)
+            status = "Up" if (st and st.isup) else "Down"
+        kind = _classify(name, description)
+        result.append(Adapter(
+            id=guid or name,
+            name=name,
+            description=description,
+            ip=ip,
+            status=status,
+            kind=kind,
+        ))
+
+    result.sort(key=lambda a: (0 if a.is_up else 1,
+                               _KIND_ORDER.get(a.kind, 9), a.name))
+    return result
+
+
+def current_ip_for(adapter: Adapter) -> str:
+    """启动前现查现用：按网卡名称实时查询当前 IPv4（应对 DHCP 换址）。
+
+    查询成功但网卡当前没有 IPv4 时返回空字符串，调用方必须据此取消
+    启动（不得使用过期地址）；仅当查询本身异常时才回退缓存的 adapter.ip。
+    """
+    try:
+        ip, _ips = _ipv4_of(adapter.name)
+    except Exception:
+        return adapter.ip
+    return ip

@@ -1,0 +1,848 @@
+"""NetPicker 主 GUI：网卡卡片、拖拽投放、应用启动与持久化。"""
+from __future__ import annotations
+
+import math
+import queue
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox
+
+from tkinterdnd2 import DND_FILES, TkinterDnD
+
+import storage
+import theme
+from adapters import Adapter, current_ip_for, enumerate_adapters
+from icons import get_app_icon
+from launcher import ASSETS_DIR, LauncherError, launch_bound, resolve_shortcut
+
+APP_EXTS = (".exe", ".lnk")
+
+
+def parse_dnd_files(raw: str) -> list:
+    """解析 tkdnd 丢弃的文件列表：花括号包裹含空格路径，其余按空白分隔。"""
+    parts, buf, depth = [], "", 0
+    for ch in raw:
+        if ch == "{":
+            depth += 1
+            if depth == 1:
+                continue
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                parts.append(buf)
+                buf = ""
+                continue
+        if ch in " \t\r\n" and depth == 0:
+            if buf:
+                parts.append(buf)
+                buf = ""
+            continue
+        buf += ch
+    if buf:
+        parts.append(buf)
+    return parts
+
+
+def round_rect(canvas: tk.Canvas, x1, y1, x2, y2, radius=14, **kwargs):
+    """在 Canvas 上绘制圆角矩形（smooth 多边形）。"""
+    r = radius
+    points = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
+class Tooltip:
+    """轻量提示气泡。"""
+
+    def __init__(self, widget: tk.Widget, text: str):
+        self.tw = tk.Toplevel(widget)
+        self.tw.wm_overrideredirect(True)
+        x = widget.winfo_pointerx() + 12
+        y = widget.winfo_pointery() + 16
+        self.tw.wm_geometry(f"+{x}+{y}")
+        self.tw.attributes("-topmost", True)
+        tk.Label(
+            self.tw, text=text, justify="left", bg=theme.TOOLTIP_BG,
+            fg=theme.TEXT, font=theme.FONT_TINY, bd=1, relief="solid",
+            padx=6, pady=4, wraplength=400,
+        ).pack()
+
+
+class SlimScrollbar(tk.Canvas):
+    """深色主题自绘纵向滚动条（替代原生 tk.Scrollbar）。
+
+    原生 Scrollbar 的 thumb/箭头在 Windows 上由系统主题绘制、无视
+    自定义颜色（实测渲染近白 RGB 240,240,240），与深色主题冲突，故自绘：
+    - thumb #3d4658、悬停 #4a566e，最小高度 30px；
+    - 内容无需滚动时自动隐藏（pack_forget），出现滚动空间时恢复；
+    - thumb 可拖拽（B1-Motion），点击 thumb 外区域翻页。
+    """
+
+    PACK_KW = {"side": "right", "fill": "y", "padx": (0, 4)}
+
+    def __init__(self, master, canvas: tk.Canvas, width: int = 10,
+                 thumb_color: str = "#3d4658", hover_color: str = "#4a566e",
+                 min_thumb: int = 30, **kw):
+        super().__init__(master, width=width, bg=theme.BG,
+                         highlightthickness=0, **kw)
+        self.canvas = canvas
+        self.thumb_color = thumb_color
+        self.hover_color = hover_color
+        self.min_thumb = min_thumb
+        self._first, self._last = 0.0, 1.0
+        self._hovering = False
+        self._dragging = False
+        self._drag_offset = 0.0
+
+        canvas.configure(yscrollcommand=self.set)
+        self.pack(**self.PACK_KW)
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    # ---- 与目标画布同步（含自动隐藏） ----
+
+    def set(self, first, last) -> None:
+        """canvas yscrollcommand 回调：同步 thumb 并按需显示/隐藏。"""
+        self._first, self._last = float(first), float(last)
+        if self._first <= 0 and self._last >= 1:
+            if self.winfo_manager():
+                self.pack_forget()
+        elif not self.winfo_ismapped():
+            self.pack(**self.PACK_KW)
+        self._redraw()
+
+    # ---- 绘制 ----
+
+    def _set_hover(self, hovering: bool) -> None:
+        self._hovering = hovering
+        self._redraw()
+
+    def _redraw(self) -> None:
+        self.delete("all")
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if h <= 1 or self._last <= self._first:
+            return
+        ratio = self._last - self._first
+        thumb_h = max(ratio * h, min(self.min_thumb, h))
+        if ratio * h < thumb_h:
+            # thumb 触底最小高度：按滚动进度在剩余轨道内定位
+            progress = self._first / max(1.0 - ratio, 1e-9)
+            y0 = progress * (h - thumb_h)
+        else:
+            y0 = self._first * h
+        color = self.hover_color if (self._hovering or self._dragging) \
+            else self.thumb_color
+        self.create_rectangle(2, y0, w - 2, y0 + thumb_h, fill=color,
+                              outline="")
+
+    # ---- 鼠标交互 ----
+
+    def _on_press(self, event) -> None:
+        h = max(self.winfo_height(), 1)
+        y0, y1 = self._first * h, self._last * h
+        if y0 <= event.y <= y1:
+            self._dragging = True
+            self._drag_offset = event.y - y0
+            self._redraw()
+        else:
+            # 点击 thumb 外区域：向点击方向翻一页
+            self.canvas.yview_scroll(1 if event.y > y1 else -1, "pages")
+
+    def _on_drag(self, event) -> None:
+        if not self._dragging:
+            return
+        h = max(self.winfo_height(), 1)
+        ratio = self._last - self._first
+        max_first = 1.0 - ratio
+        new_first = (event.y - self._drag_offset) / max(h - ratio * h, 1e-9) \
+            * max_first
+        self.canvas.yview_moveto(max(0.0, min(new_first, max_first)))
+
+    def _on_release(self, event) -> None:
+        self._dragging = False
+        self._redraw()
+
+
+class AdapterCard(tk.Canvas):
+    """单张网卡卡片：信息区 + 应用图标网格 + 拖拽投放区。"""
+
+    W = theme.CARD_W
+
+    def __init__(self, master, adapter: Adapter, apps: list, host, **kw):
+        self._rows = max(1, math.ceil(max(len(apps), 1) / theme.GRID_COLS))
+        height = theme.GRID_Y0 + max(self._rows * theme.CELL_H, 118) + 56
+        super().__init__(
+            master, width=self.W, height=height, bg=theme.BG,
+            highlightthickness=0, **kw,
+        )
+        self.adapter = adapter
+        self.apps = list(apps)
+        self.host = host
+        self.dropping = False
+        self.running = set()          # 运行中的应用下标
+        self._toast_text = ""
+        self._toast_ok = True
+        self._toast_job = None
+        self._tooltip = None
+        self._tooltip_job = None
+        self._add_btn = None
+
+        self._draw()
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.drop_target_register(DND_FILES)
+        self.bind("<<DropEnter>>", lambda e: self._set_drop(True))
+        self.bind("<<DropLeave>>", lambda e: self._set_drop(False))
+        self.bind("<<Drop>>", self._on_drop)
+
+    # ---- 交互状态 ----
+
+    def _set_hover(self, hovering: bool) -> None:
+        self.hovering = hovering
+        self._draw()
+
+    def _set_drop(self, dropping: bool) -> None:
+        self.dropping = dropping
+        self._draw()
+
+    def _on_drop(self, event) -> None:
+        self.dropping = False
+        files = parse_dnd_files(event.data)
+        if files:
+            self.host.on_drop_files(self.adapter, files)
+        else:
+            self.toast("无法识别拖入的文件", ok=False)
+
+    def reload(self, apps: list) -> None:
+        """外部（宿主）更新应用列表后重绘卡片。"""
+        self._cancel_tooltip()
+        self.apps = list(apps)
+        self.running = {i for i in self.running if i < len(self.apps)}
+        self._draw()
+
+    def set_running(self, idx: int, running: bool) -> None:
+        """更新应用"运行中"绿点状态。"""
+        if running:
+            self.running.add(idx)
+        else:
+            self.running.discard(idx)
+        self._draw()
+
+    def toast(self, text: str, ok: bool = True) -> None:
+        """卡片底部轻量提示，2.4 秒后自动消失。"""
+        self._toast_text = text
+        self._toast_ok = ok
+        self._draw()
+        if self._toast_job:
+            self.after_cancel(self._toast_job)
+        self._toast_job = self.after(2400, self._clear_toast)
+
+    def _clear_toast(self) -> None:
+        self._toast_text = ""
+        self._toast_job = None
+        self._draw()
+
+    # ---- 绘制 ----
+
+    def _draw(self) -> None:
+        self.delete("all")
+        a = self.adapter
+        self._rows = max(1, math.ceil(max(len(self.apps), 1) / theme.GRID_COLS))
+        height = theme.GRID_Y0 + max(self._rows * theme.CELL_H, 118) + 56
+        if int(self.cget("height")) != height:
+            self.configure(height=height)
+        w, h = self.W, height
+
+        bg = theme.CARD_BG_HOVER if getattr(self, "hovering", False) else theme.CARD_BG
+        border = theme.DROP if self.dropping else (
+            theme.CARD_BORDER_HOVER if getattr(self, "hovering", False)
+            else theme.CARD_BORDER
+        )
+        round_rect(self, 6, 6, w - 6, h - 6, theme.CARD_RADIUS,
+                   fill=bg, outline=border, width=2 if self.dropping else 1)
+
+        # 顶部：状态点 + 网卡名 + 类型徽标
+        dot_color = "#3ddc84" if a.is_up else theme.TEXT_FAINT
+        self.create_oval(26, 24, 36, 34, fill=dot_color, outline="")
+        self.create_text(44, 29, text=a.name, anchor="w",
+                         font=theme.FONT_NAME, fill=theme.TEXT)
+        self.create_text(w - 26, 24, text=a.description[:34] or " ", anchor="e",
+                         font=theme.FONT_TINY, fill=theme.TEXT_FAINT)
+
+        badge_bg, badge_fg = theme.BADGE.get(a.kind, theme.BADGE["other"])
+        label = theme.KIND_LABEL.get(a.kind, "其他")
+        round_rect(self, 26, 46, 74, 66, 10, fill=badge_bg, outline="")
+        self.create_text(50, 56, text=label, font=theme.FONT_BADGE, fill=badge_fg)
+
+        # IP 大字
+        self.create_text(26, 92, text=a.ip, anchor="w",
+                         font=theme.FONT_IP, fill=theme.TEXT)
+
+        # 应用区
+        if not self.apps:
+            round_rect(self, theme.GRID_X0, theme.GRID_Y0,
+                       w - theme.GRID_X0, theme.GRID_Y0 + 118, 12,
+                       fill="", outline=theme.TEXT_FAINT, dash=(4, 4), width=1)
+            self.create_text(
+                w / 2, theme.GRID_Y0 + 59,
+                text="拖拽应用图标到此处\n或点击右下角 ＋ 添加",
+                font=theme.FONT_APP, fill=theme.TEXT_FAINT, justify="center",
+            )
+        else:
+            self._draw_apps()
+
+        # 右下角 ＋ 按钮（toast 显示期间隐藏，避免重叠）
+        if self._add_btn is not None:
+            self._add_btn.destroy()
+            self._add_btn = None
+        if not self._toast_text:
+            self._add_btn = tk.Button(
+                self, text="＋ 添加", font=theme.FONT_BTN, bd=0, cursor="hand2",
+                bg="#2a3140", fg=theme.TEXT, activebackground="#343d4d",
+                activeforeground=theme.TEXT,
+                command=lambda: self.host.on_add(self.adapter),
+            )
+            self.create_window(w - 30, h - 28, window=self._add_btn,
+                               width=72, height=28, anchor="e")
+
+        # 底部 toast
+        if self._toast_text:
+            color = theme.ACCENT if self._toast_ok else theme.DANGER
+            round_rect(self, w / 2 - 175, h - 46, w / 2 + 175, h - 10, 10,
+                       fill=theme.TOOLTIP_BG, outline=color)
+            self.create_text(w / 2, h - 28, text=self._toast_text,
+                             font=theme.FONT_TINY,
+                             fill=theme.TEXT if self._toast_ok else theme.DANGER)
+
+    def _draw_apps(self) -> None:
+        for i, app in enumerate(self.apps):
+            col = i % theme.GRID_COLS
+            row = i // theme.GRID_COLS
+            cx = theme.GRID_X0 + col * theme.CELL_W + theme.CELL_W // 2
+            cy = theme.GRID_Y0 + row * theme.CELL_H
+            tags = ("app", f"app{i}")
+
+            photo = get_app_icon(app["exe_path"], 40)
+            self.create_image(cx, cy + 24, image=photo, tags=tags)
+
+            name = app.get("name", "?")
+            short = name if len(name) <= 12 else name[:11] + "…"
+            self.create_text(cx, cy + 56, text=short,
+                             font=theme.FONT_APP, fill=theme.TEXT_DIM, tags=tags)
+
+            if i in self.running:
+                gx = cx + 20
+                self.create_oval(gx - 5, cy + 6, gx + 5, cy + 16,
+                                 fill="#3ddc84", outline=theme.CARD_BG, width=2,
+                                 tags=("run", f"run{i}"))
+
+            self.tag_bind(f"app{i}", "<Button-1>",
+                          lambda e, idx=i: self._launch(idx))
+            self.tag_bind(f"app{i}", "<Button-3>",
+                          lambda e, idx=i: self._show_menu(idx, e))
+            self.tag_bind(f"app{i}", "<Enter>",
+                          lambda e, idx=i: self._schedule_tooltip(idx))
+            self.tag_bind(f"app{i}", "<Leave>",
+                          lambda e: self._cancel_tooltip())
+
+    # ---- 应用交互 ----
+
+    def _launch(self, idx: int) -> None:
+        self._cancel_tooltip()
+        self.host.on_launch(self.adapter, self.apps[idx], self, idx)
+
+    def _show_menu(self, idx: int, event) -> None:
+        self._cancel_tooltip()
+        menu = tk.Menu(self, tearoff=0, bg=theme.CARD_BG, fg=theme.TEXT,
+                       activebackground="#2a3140", activeforeground=theme.TEXT,
+                       font=theme.FONT_BTN, bd=1)
+        menu.add_command(label="▶  启动",
+                         command=lambda: self._launch(idx))
+        menu.add_command(label="✕  移除此应用",
+                         command=lambda: self.host.on_remove(self.adapter, idx))
+        menu.add_separator()
+        menu.add_command(label="打开文件位置",
+                         command=lambda: self._reveal(idx))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _reveal(self, idx: int) -> None:
+        exe = self.apps[idx].get("exe_path", "")
+        if exe:
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", exe],
+                             creationflags=0x08000000)
+
+    def _schedule_tooltip(self, idx: int) -> None:
+        self._cancel_tooltip()
+        app = self.apps[idx]
+        args = app.get("args") or []
+        text = f"{app.get('name', '?')}\n{app.get('exe_path', '')}"
+        if args:
+            text += "\n参数: " + " ".join(args)
+        self._tooltip_job = self.after(
+            550, lambda: self._show_tooltip(text))
+
+    def _show_tooltip(self, text: str) -> None:
+        self._tooltip_job = None
+        self._tooltip = Tooltip(self, text)
+
+    def _cancel_tooltip(self) -> None:
+        if self._tooltip_job:
+            self.after_cancel(self._tooltip_job)
+            self._tooltip_job = None
+        if self._tooltip is not None:
+            try:
+                self._tooltip.tw.destroy()
+            except Exception:
+                pass
+            self._tooltip = None
+
+
+class NetPickerApp(TkinterDnD.Tk):
+    """NetPicker 主窗口。"""
+
+    CARD_GAP = 16
+
+    def __init__(self):
+        super().__init__()
+        self.title("NetPicker · 按网卡启动应用")
+        self.geometry("980x700")
+        self.minsize(700, 480)
+        self.configure(bg=theme.BG)
+        try:
+            ico = ASSETS_DIR / "FBI.ico"
+            if ico.is_file():
+                self.iconbitmap(str(ico))
+        except Exception:
+            pass
+
+        self.config_data = storage.load_config()
+        self.adapters: list = []
+        self.cards: dict = {}
+        self.current_view = "launcher"
+        self.monitor_view = None
+        self.monitor_thread = None
+        self._view_buttons = {}
+        self._ui_queue = queue.Queue()
+
+        self._build_header()
+        self._build_body()
+        self.bind_all("<MouseWheel>", self._on_wheel)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._pump_ui_queue()
+
+        self.refresh()
+
+    # ---- 线程 → 主线程的任务队列（避免后台线程直接调用 tkinter） ----
+
+    def _ui(self, func) -> None:
+        """后台线程投递回调，由主线程执行。"""
+        self._ui_queue.put(func)
+
+    def _pump_ui_queue(self) -> None:
+        while True:
+            try:
+                func = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                func()
+            except Exception:
+                pass
+        try:
+            self.after(60, self._pump_ui_queue)
+        except tk.TclError:
+            pass
+
+    # ---- 界面搭建 ----
+
+    def _build_header(self) -> None:
+        header = tk.Frame(self, bg=theme.BG)
+        self.header_frame = header
+        header.pack(fill="x", padx=20, pady=(16, 8))
+
+        left = tk.Frame(header, bg=theme.BG)
+        left.pack(side="left")
+        tk.Label(left, text="NetPicker", font=theme.FONT_TITLE,
+                 bg=theme.BG, fg=theme.TEXT).pack(anchor="w")
+        tk.Label(left, text="把应用图标拖到网卡卡片上，点击图标即从该网卡启动",
+                 font=theme.FONT_SUB, bg=theme.BG,
+                 fg=theme.TEXT_DIM).pack(anchor="w")
+
+        self.status_var = tk.StringVar(value="正在枚举网卡…")
+        tk.Label(header, textvariable=self.status_var, font=theme.FONT_STATUS,
+                 bg=theme.BG, fg=theme.TEXT_DIM).pack(side="right", padx=12)
+
+        # 视图切换（最右侧）
+        switch = tk.Frame(header, bg=theme.BG)
+        switch.pack(side="right", padx=(10, 0))
+        for key, label in (("launcher", "启动器"), ("monitor", "流量监控")):
+            btn = tk.Button(
+                switch, text=label, font=theme.FONT_BTN, bd=0, cursor="hand2",
+                padx=12, pady=5,
+                command=lambda k=key: self._toggle_view(k),
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._view_buttons[key] = btn
+        self._paint_view_buttons()
+
+        refresh_btn = tk.Button(
+            header, text="↻ 刷新网卡", font=theme.FONT_BTN_BIG, bd=0,
+            cursor="hand2", bg="#2a3140", fg=theme.TEXT,
+            activebackground="#343d4d", activeforeground=theme.TEXT,
+            padx=14, pady=6, command=self.refresh,
+        )
+        refresh_btn.pack(side="right", padx=(0, 8))
+
+    def _paint_view_buttons(self) -> None:
+        """当前视图按钮高亮，其余保持低对比。"""
+        for key, btn in self._view_buttons.items():
+            active = key == self.current_view
+            btn.configure(
+                bg="#2a3140" if active else theme.BG,
+                fg=theme.TEXT if active else theme.TEXT_DIM,
+                activebackground="#343d4d", activeforeground=theme.TEXT,
+            )
+
+    def _build_body(self) -> None:
+        container = tk.Frame(self, bg=theme.BG)
+        container.pack(fill="both", expand=True)
+        self.view_container = container
+
+        body = tk.Frame(container, bg=theme.BG)
+        self.launcher_view = body
+        body.pack(fill="both", expand=True)
+
+        self.body_canvas = tk.Canvas(body, bg=theme.BG, highlightthickness=0)
+        # 自绘深色滚动条：原生 Scrollbar 在 Windows 上无视 thumb 颜色（渲染近白）
+        self.slim_scrollbar = SlimScrollbar(body, self.body_canvas, width=10)
+        self.body_canvas.pack(side="left", fill="both", expand=True)
+
+        self.cards_frame = tk.Frame(self.body_canvas, bg=theme.BG)
+        self.body_canvas.create_window((14, 14), window=self.cards_frame,
+                                       anchor="nw", tags="inner")
+        self.cards_frame.bind(
+            "<Configure>", lambda e: self._update_scrollregion())
+        self.body_canvas.bind("<Configure>", self._regrid)
+
+    def _on_wheel(self, event) -> None:
+        """滚轮作用于当前视图的滚动区。"""
+        if self.current_view == "monitor" and self.monitor_view is not None:
+            self.monitor_view.list_canvas.yview_scroll(
+                -1 * (event.delta // 120), "units")
+        else:
+            self.body_canvas.yview_scroll(-1 * (event.delta // 120), "units")
+
+    def _update_scrollregion(self) -> None:
+        """滚动区域底部补 20px 内边距，滚到底时最后一张卡不贴窗口边缘。"""
+        bbox = self.body_canvas.bbox("all")
+        if bbox:
+            self.body_canvas.configure(
+                scrollregion=(bbox[0], bbox[1], bbox[2], bbox[3] + 20))
+
+    def _cols_for_width(self, width: int) -> int:
+        """根据可用宽度计算每行卡片数。"""
+        return max(1, (width - 28) // (AdapterCard.W + self.CARD_GAP))
+
+    def _fit_window_height(self) -> None:
+        """按卡片行数自适应窗口高度：仅在内容放不下时放大（≤屏幕 90%）。"""
+        if not self.cards:
+            return
+        width = self.body_canvas.winfo_width()
+        if width <= 1:  # 窗口尚未映射时用默认宽度估算
+            width = max(self.winfo_width(), 980)
+        cols = self._cols_for_width(width)
+        rows = math.ceil(len(self.cards) / cols)
+        card_h = max((c.winfo_reqheight() for c in self.cards.values()),
+                     default=0)
+        header_h = self.header_frame.winfo_reqheight()
+        # 头部 pady(16,8) + 画布内偏移 14 + 每行卡片+pady + 底部 20px 内边距
+        need = header_h + 24 + 14 + rows * (card_h + self.CARD_GAP) + 20 + 6
+        need = min(need, int(self.winfo_screenheight() * 0.9))
+        if need > self.winfo_height() + 4:
+            win_w = self.winfo_width() if self.winfo_width() > 1 else 980
+            self.geometry(f"{win_w}x{need}")
+
+    # ---- 视图切换与监控 ----
+
+    def _toggle_view(self, name: str) -> None:
+        """启动器 / 流量监控 两视图互斥切换，监控采样只在显示时运行。"""
+        if name == self.current_view:
+            return
+        if name == "monitor":
+            self._ensure_monitor()
+            self.launcher_view.pack_forget()
+            self.monitor_view.pack(fill="both", expand=True)
+            self._start_monitor()
+            self.monitor_view.on_show()
+            self.status_var.set("流量监控 · 每秒采样")
+        else:
+            self._stop_monitor()
+            self.monitor_view.on_hide()
+            self.monitor_view.pack_forget()
+            self.launcher_view.pack(fill="both", expand=True)
+            up = sum(1 for a in self.adapters if a.is_up)
+            self.status_var.set(
+                f"{len(self.adapters)} 个网卡 · {up} 个已连接 · "
+                f"{time.strftime('%H:%M:%S')}")
+        self.current_view = name
+        self._paint_view_buttons()
+
+    def _ensure_monitor(self) -> None:
+        if self.monitor_view is not None:
+            return
+        from monitor.ui import MonitorView
+
+        self.monitor_view = MonitorView(self.view_container, self)
+
+    def _start_monitor(self) -> None:
+        if self.monitor_thread is not None and self.monitor_thread.is_alive():
+            return
+        from monitor import MonitorThread
+
+        self.monitor_thread = MonitorThread(self.get_bindings)
+        self.monitor_thread.start()
+
+    def _stop_monitor(self) -> None:
+        thread = self.monitor_thread
+        if thread is None:
+            return
+        thread.stop()
+        thread.join(timeout=1.5)
+        self.monitor_thread = None
+
+    def monitor_snapshot(self):
+        """供监控视图轮询读取最新快照。"""
+        thread = self.monitor_thread
+        return thread.latest() if thread is not None else None
+
+    def get_bindings(self) -> dict:
+        """exe 路径（小写）→ 绑定的网卡，实时反映配置变化。
+
+        同时登记文件名（如 gameviewer.exe）作为兜底键：同一应用可能从
+        子目录（bin\\）启动，路径不同但文件名一致，仍应视为已绑定。
+        """
+        result = {}
+        for adapter in self.adapters:
+            apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+            for app in apps:
+                exe = (app.get("exe_path") or "").lower()
+                if not exe:
+                    continue
+                result.setdefault(exe, adapter)
+                name = exe.rsplit("\\", 1)[-1]
+                result.setdefault(name, adapter)
+        return result
+
+    # ---- 网卡刷新 ----
+
+    def refresh(self) -> None:
+        """后台线程枚举网卡，完成后回主线程重建卡片。"""
+        self.status_var.set("正在枚举网卡…")
+        threading.Thread(target=self._refresh_worker, daemon=True).start()
+
+    def _refresh_worker(self) -> None:
+        error = ""
+        adapters = []
+        try:
+            adapters = enumerate_adapters()
+        except Exception as exc:
+            error = f"网卡枚举失败：{exc}"
+        self._ui(lambda: self._apply_adapters(adapters, error))
+
+    def _apply_adapters(self, adapters: list, error: str) -> None:
+        for child in self.cards_frame.winfo_children():
+            child.destroy()
+        self.cards = {}
+        self.adapters = adapters
+
+        if error:
+            self.status_var.set(error)
+        else:
+            up_count = sum(1 for a in adapters if a.is_up)
+            self.status_var.set(
+                f"{len(adapters)} 个网卡 · {up_count} 个已连接 · "
+                f"{time.strftime('%H:%M:%S')}")
+
+        for adapter in adapters:
+            apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+            card = AdapterCard(self.cards_frame, adapter, apps, self)
+            self.cards[adapter.id] = card
+        self._regrid(force=True)
+        self.update_idletasks()
+        self._fit_window_height()
+
+    def _regrid(self, event=None, force: bool = False) -> None:
+        """根据窗口宽度决定每行卡片数并重新排布。"""
+        width = self.body_canvas.winfo_width() or 980
+        cols = self._cols_for_width(width)
+        for i, card in enumerate(self.cards.values()):
+            card.grid_configure(row=i // cols, column=i % cols,
+                                padx=self.CARD_GAP // 2,
+                                pady=self.CARD_GAP // 2, sticky="n")
+        self.cards_frame.configure(
+            width=max(cols * (AdapterCard.W + self.CARD_GAP), 200))
+
+    # ---- 卡片回调（增删启动） ----
+
+    def rebind_app(self, exe_path: str, app_name: str, target) -> bool:
+        """把应用从原网卡解绑并绑到 target（target=None 表示取消绑定）。
+
+        保留原有的启动参数与工作目录；监控页右键改绑即调用此方法。
+        """
+        exe_lower = (exe_path or "").lower()
+        if not exe_lower:
+            return False
+
+        entry = None
+        changed = False
+        for adapter in self.adapters:
+            apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+            keep = []
+            for app in apps:
+                if (app.get("exe_path") or "").lower() == exe_lower:
+                    if entry is None:
+                        entry = dict(app)
+                    changed = True
+                    continue
+                keep.append(app)
+            if len(keep) != len(apps):
+                storage.set_apps(self.config_data, adapter.id, adapter.name,
+                                 keep)
+
+        if target is not None:
+            apps = storage.get_apps(self.config_data, target.id, target.name)
+            if not any((a.get("exe_path") or "").lower() == exe_lower
+                       for a in apps):
+                apps.append(entry or {"name": app_name, "exe_path": exe_path,
+                                      "args": [], "workdir": ""})
+                storage.set_apps(self.config_data, target.id, target.name, apps)
+                changed = True
+
+        if changed:
+            storage.save_config(self.config_data)
+            self._reload_cards()
+        return changed
+
+    def _reload_cards(self) -> None:
+        """配置变更后刷新启动器卡片上的应用列表。"""
+        for adapter in self.adapters:
+            card = self.cards.get(adapter.id)
+            if card is not None:
+                card.reload(storage.get_apps(self.config_data, adapter.id,
+                                             adapter.name))
+
+    def on_add(self, adapter: Adapter) -> None:
+        path = filedialog.askopenfilename(
+            parent=self, title="选择程序或快捷方式",
+            filetypes=[("程序 / 快捷方式", "*.exe *.lnk"),
+                       ("所有文件", "*.*")])
+        if path:
+            self._add_paths(adapter, [path])
+
+    def on_drop_files(self, adapter: Adapter, paths: list) -> None:
+        self._add_paths(adapter, paths)
+
+    def _add_paths(self, adapter: Adapter, paths: list) -> None:
+        card = self.cards.get(adapter.id)
+        if card is None:
+            return
+        apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+        added = 0
+        for raw in paths:
+            path = Path(raw.strip('"'))
+            ext = path.suffix.lower()
+            if ext == ".lnk":
+                exe, args, workdir = resolve_shortcut(path)
+                if not exe or not Path(exe).is_file():
+                    card.toast(f"快捷方式目标不存在：{path.name}", ok=False)
+                    continue
+                exe_path, app_args, name = exe, list(args), path.stem
+            elif ext == ".exe":
+                if not path.is_file():
+                    card.toast(f"文件不存在：{path.name}", ok=False)
+                    continue
+                exe_path, app_args, name = str(path), [], path.stem
+                workdir = ""
+            else:
+                card.toast(f"仅支持 .exe 或 .lnk 文件：{path.name}", ok=False)
+                continue
+            if any(a["exe_path"].lower() == exe_path.lower() for a in apps):
+                card.toast(f"已存在：{name}", ok=False)
+                continue
+            apps.append({"name": name, "exe_path": exe_path,
+                         "args": app_args, "workdir": workdir})
+            added += 1
+        if added:
+            storage.set_apps(self.config_data, adapter.id, adapter.name, apps)
+            storage.save_config(self.config_data)
+            card.reload(storage.get_apps(self.config_data, adapter.id,
+                                         adapter.name))
+            card.toast(f"已添加 {added} 个应用到 {adapter.name}")
+
+    def on_remove(self, adapter: Adapter, idx: int) -> None:
+        card = self.cards.get(adapter.id)
+        if card is None:
+            return
+        apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+        if not 0 <= idx < len(apps):
+            return
+        removed = apps.pop(idx)
+        storage.set_apps(self.config_data, adapter.id, adapter.name, apps)
+        storage.save_config(self.config_data)
+        card.reload(apps)
+        card.toast(f"已移除 {removed.get('name', '')}")
+
+    def on_launch(self, adapter: Adapter, app: dict,
+                  card: AdapterCard, idx: int) -> None:
+        """启动前现查现用网卡 IP，经 ForceBindIP 启动并给出反馈。"""
+
+        def worker():
+            ip = current_ip_for(adapter)
+            if not ip:
+                self._ui(lambda: card.toast(
+                    "该网卡当前没有可用 IPv4，已取消启动", ok=False))
+                return
+            try:
+                proc = launch_bound(ip, app["exe_path"], app.get("args", []),
+                                    workdir=app.get("workdir") or None)
+            except LauncherError as exc:
+                msg = str(exc)
+                self._ui(lambda: messagebox.showerror(
+                    "启动失败", msg + "\n\n提示：也可尝试以管理员身份运行 "
+                    "NetPicker。", parent=self))
+                return
+
+            def started():
+                card.set_running(idx, True)
+                card.toast(f"已通过 {ip} 启动 {app.get('name', '')}")
+                threading.Thread(target=_poll, daemon=True).start()
+
+            def _poll():
+                while proc.poll() is None:
+                    time.sleep(2)
+                self._ui(lambda: card.set_running(idx, False))
+
+            self._ui(started)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---- 退出 ----
+
+    def _on_close(self) -> None:
+        self._stop_monitor()
+        storage.save_config(self.config_data)
+        self.destroy()

@@ -1,0 +1,40 @@
+sequenceDiagram
+    participant UI as NetPickerApp(主线程)
+    participant MV as MonitorView
+    participant MT as MonitorThread(采样线程, 1s节拍)
+    participant ES as estats(iphlpapi/ctypes)
+    participant PS as psutil
+
+    Note over UI: 启动时
+    UI->>MT: MonitorThread(get_bindings=self.get_bindings)
+    MT->>MT: start(), 后台循环
+
+    loop 每 1 秒（采样线程内串行）
+        MT->>PS: net_io_counters(pernic=True)
+        PS-->>MT: 各网卡累计计数（差分→速率, 写 RingBuffer）
+        MT->>PS: net_connections(kind="inet")
+        PS-->>MT: 全部连接（含 PID 归属）
+        loop 每条 ESTABLISHED 非环回 IPv4 TCP
+            MT->>ES: SetPerTcpConnectionEStats(EnableCollection=1)
+            ES-->>MT: rc=0（非管理员 rc=5→降级标记）
+            MT->>ES: GetPerTcpConnectionEStats(Rod, RodSize=96→56探测)
+            ES-->>MT: (rc, DataBytesIn, DataBytesOut)
+            MT->>MT: 差分→连接速率, 并入进程会话累计(16TiB闸门)
+        end
+        MT->>PS: net_if_addrs()（laddr→网卡实时映射）
+        MT->>ES: GetBestRoute(raddr)（未绑定进程的默认线路）
+        MT->>MT: judge(): 风险判定(规则表) → 聚合 ProcTraffic/Alert
+        MT->>MT: 构造 frozen SampleSnapshot
+        MT-->>MT: self._snapshot = snap（原子引用替换）
+    end
+
+    loop 主线程 after(1000)
+        UI->>MV: poll()
+        MV->>MT: latest()（只读快照引用）
+        MT-->>MV: SampleSnapshot
+        MV->>MV: 行 diff（proc_key）→ itemconfigure 原位更新 / 增删行
+        MV->>UI: 告警横幅 / 风险点 / sparkline 刷新
+    end
+
+    UI->>MT: stop()（窗口关闭）
+    MT-->>UI: Event 退出, join(0.5s)
