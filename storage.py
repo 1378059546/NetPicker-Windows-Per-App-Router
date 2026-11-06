@@ -18,6 +18,18 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 
 NAMES_KEY = "__adapter_names"  # 保留键：记录 guid → 网卡名称，用于回退匹配
 
+ROUTE_KEY = "route"  # 应用可选字段："auto" | "inject" | "proxy"（缺省 auto）
+VALID_ROUTES = ("auto", "inject", "proxy")
+
+
+def get_route(app: dict) -> str:
+    """读应用的通道设置；缺失/非法值一律视为 "auto"。
+
+    旧配置没有 route 字段 → 返回 "auto"（按 exe 类型自动判定）。
+    """
+    route = (app.get(ROUTE_KEY) or "auto") if isinstance(app, dict) else "auto"
+    return route if route in VALID_ROUTES else "auto"
+
 
 def load_config() -> dict:
     """读取配置；文件缺失或损坏时返回空 dict。"""

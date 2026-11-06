@@ -17,7 +17,10 @@ import storage
 import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
 from icons import get_app_icon
-from launcher import ASSETS_DIR, LauncherError, launch_bound, resolve_shortcut
+from launcher import (ASSETS_DIR, LaunchHandle, LauncherError,
+                      detect_route_mode, launch_bound, launch_proxied,
+                      resolve_shortcut)
+from relay import EgressUnavailable
 
 APP_EXTS = (".exe", ".lnk")
 
@@ -440,6 +443,7 @@ class NetPickerApp(TkinterDnD.Tk):
         self._view_buttons = {}
         self._ui_queue = queue.Queue()
         self._frameless_hwnd = None
+        self._launch_handles: list = []   # 运行中的 LaunchHandle（双通道）
 
         self._build_titlebar()
         self._build_header()
@@ -903,7 +907,11 @@ class NetPickerApp(TkinterDnD.Tk):
 
     def on_launch(self, adapter: Adapter, app: dict,
                   card: AdapterCard, idx: int) -> None:
-        """启动前现查现用网卡 IP，经 ForceBindIP 启动并给出反馈。"""
+        """启动前现查现用网卡 IP，按 route 选择双通道并给出反馈。
+
+        route="auto" 时按 exe 类型自动判定：Chromium 系走本地代理通道
+        （launch_proxied），其余走 ForceBindIP 注入通道（launch_bound）。
+        """
 
         def worker():
             ip = current_ip_for(adapter)
@@ -911,24 +919,48 @@ class NetPickerApp(TkinterDnD.Tk):
                 self._ui(lambda: card.toast(
                     "该网卡当前没有可用 IPv4，已取消启动", ok=False))
                 return
+            route = storage.get_route(app)
+            if route == "auto":
+                mode = detect_route_mode(app["exe_path"])
+            else:
+                mode = route
             try:
-                proc = launch_bound(ip, app["exe_path"], app.get("args", []),
-                                    workdir=app.get("workdir") or None)
-            except LauncherError as exc:
+                if mode == "proxy":
+                    handle = launch_proxied(
+                        ip, app["exe_path"], app.get("args", []),
+                        workdir=app.get("workdir") or None)
+                else:
+                    proc = launch_bound(
+                        ip, app["exe_path"], app.get("args", []),
+                        workdir=app.get("workdir") or None)
+                    handle = LaunchHandle(mode="inject", proc=proc)
+            except (LauncherError, EgressUnavailable) as exc:
                 msg = str(exc)
                 self._ui(lambda: messagebox.showerror(
                     "启动失败", msg + "\n\n提示：也可尝试以管理员身份运行 "
                     "NetPicker。", parent=self))
                 return
 
+            self._launch_handles.append(handle)
+
             def started():
                 card.set_running(idx, True)
-                card.toast(f"已通过 {ip} 启动 {app.get('name', '')}")
+                if handle.mode == "proxy":
+                    detail = handle.note or f"本地代理 127.0.0.1:{handle.port}"
+                    card.toast(f"已通过 {ip}（{detail}）启动 "
+                               f"{app.get('name', '')}")
+                else:
+                    card.toast(f"已通过 {ip} 启动 {app.get('name', '')}")
                 threading.Thread(target=_poll, daemon=True).start()
 
             def _poll():
-                while proc.poll() is None:
+                while handle.proc.poll() is None:
                     time.sleep(2)
+                # 进程退出（watchdog 已 relay.stop()），从持有列表移除
+                try:
+                    self._launch_handles.remove(handle)
+                except ValueError:
+                    pass
                 self._ui(lambda: card.set_running(idx, False))
 
             self._ui(started)
@@ -939,5 +971,11 @@ class NetPickerApp(TkinterDnD.Tk):
 
     def _on_close(self) -> None:
         self._stop_monitor()
+        for handle in self._launch_handles:   # 停掉所有本地代理，不留监听端口
+            try:
+                handle.stop()
+            except Exception:
+                pass
+        self._launch_handles.clear()
         storage.save_config(self.config_data)
         self.destroy()

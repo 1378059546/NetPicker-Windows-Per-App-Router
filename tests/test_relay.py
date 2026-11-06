@@ -1,0 +1,321 @@
+"""relay / 双通道启动 单元级验证。
+
+覆盖：SocksRelay 正常转发（echo server）、上游源地址强制、源网卡不存在
+的硬失败路径、launch_proxied 参数构造与冲突回退、detect_route_mode 判定、
+storage route 字段向后兼容、stop 幂等与端口释放。
+
+运行：C:\\Python312\\python.exe -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import launcher  # noqa: E402
+import relay as relay_mod  # noqa: E402
+import storage  # noqa: E402
+from relay import SocksRelay, is_local_ipv4  # noqa: E402
+
+PY_EXE = r"C:\Python312\python.exe"
+
+
+def _free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class EchoServer:
+    """本地回环 echo server：逐字节回显，并记录每个客户端的 peer 地址。"""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.peer_ips = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        self.sock.settimeout(0.2)
+        while not self._stop.is_set():
+            try:
+                conn, addr = self.sock.accept()
+            except (socket.timeout, OSError):
+                continue
+            self.peer_ips.append(addr[0])
+            try:
+                conn.settimeout(3)
+                data = conn.recv(65536)
+                conn.sendall(data)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self.sock.close()
+
+
+def _socks_connect(port: int, target: bytes, timeout: float = 5.0):
+    """作为 SOCKS5 客户端走完整握手 + CONNECT，返回 (reply, sock)。"""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    sock.settimeout(timeout)
+    sock.sendall(b"\x05\x01\x00")           # greeting: 无认证
+    reply = sock.recv(2)
+    assert reply == b"\x05\x00", f"方法协商失败: {reply!r}"
+    sock.sendall(b"\x05\x01\x00" + target)  # CMD=CONNECT
+    reply = sock.recv(32)
+    return reply, sock
+
+
+class SocksRelayTest(unittest.TestCase):
+    """relay.SocksRelay：转发、源地址、硬失败、生命周期。"""
+
+    def setUp(self):
+        self.cleanup = []
+
+    def tearDown(self):
+        for item in self.cleanup:
+            item()
+        for relay in self._relays():
+            relay.stop()
+
+    def _relays(self):
+        import gc
+        for obj in gc.get_objects():
+            if isinstance(obj, SocksRelay):
+                yield obj
+
+    def _track(self, close_fn):
+        self.cleanup.append(close_fn)
+
+    def test_relay_roundtrip_and_source_ip(self):
+        """CONNECT 经 relay 到 echo server 正常收发，上游源地址=127.0.0.1。"""
+        echo = EchoServer()
+        self._track(echo.stop)
+        relay = SocksRelay("127.0.0.1")
+        self._track(relay.stop)
+        port = relay.start()
+
+        target = b"\x01" + socket.inet_aton("127.0.0.1") + \
+            self.echo_port_bytes(echo.port)
+        reply, sock = _socks_connect(port, target)
+        self.assertEqual(reply[1], 0x00, f"CONNECT 应成功: {reply!r}")
+        sock.sendall(b"hello-netpicker")
+        self.assertEqual(sock.recv(1024), b"hello-netpicker")
+        sock.close()
+        self.assertIn("127.0.0.1", echo.peer_ips, "echo 看到的源地址应是 127.0.0.1")
+        self.assertEqual(relay.stats["total"], 1)
+        self.assertEqual(relay.stats["bind_failed"], 0)
+
+    @staticmethod
+    def echo_port_bytes(port):
+        return port.to_bytes(2, "big")
+
+    def test_hard_fail_when_source_ip_missing(self):
+        """源 IP 不存在 → 回 0x01 失败码、bind_failed=1、无成功建连。"""
+        echo = EchoServer()
+        self._track(echo.stop)
+        relay = SocksRelay("192.168.99.99")
+        self._track(relay.stop)
+        port = relay.start()
+
+        target = b"\x01" + socket.inet_aton("127.0.0.1") + \
+            self.echo_port_bytes(echo.port)
+        reply, sock = _socks_connect(port, target)
+        self.assertEqual(reply[1], 0x01, "应回 SOCKS general failure")
+        sock.close()
+        # 让事件循环处理完
+        deadline = time.time() + 2
+        while time.time() < deadline and relay.stats["bind_failed"] < 1:
+            time.sleep(0.05)
+        self.assertEqual(relay.stats["bind_failed"], 1)
+        self.assertEqual(echo.peer_ips, [], "硬失败时不能有任何成功建连")
+        self.assertTrue(relay.stats["last_error"])
+
+    def test_ipv6_target_reply_08(self):
+        """ATYP=0x04（IPv6）→ 回 0x08 地址类型不支持。"""
+        relay = SocksRelay("127.0.0.1")
+        self._track(relay.stop)
+        port = relay.start()
+        target = b"\x04" + b"\x00" * 16 + (80).to_bytes(2, "big")
+        reply, sock = _socks_connect(port, target)
+        self.assertEqual(reply[1], 0x08)
+        sock.close()
+
+    def test_stop_idempotent_and_port_released(self):
+        """stop() 幂等；连续 start/stop 10 次不报 WinError 10048。"""
+        relay = SocksRelay("127.0.0.1")
+        self._track(relay.stop)
+        for _ in range(10):
+            port = relay.start()
+            relay.stop()
+            relay.stop()  # 幂等
+            # 端口应已释放：可立即重新 bind
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(("127.0.0.1", port))
+            probe.close()
+        self.assertEqual(relay.stats["active"], 0)
+
+    def test_reject_non_loopback_host(self):
+        """host 非 127.x → 构造时直接拒绝。"""
+        with self.assertRaises(ValueError):
+            SocksRelay("127.0.0.1", host="0.0.0.0")
+
+    def test_is_local_ipv4(self):
+        self.assertTrue(is_local_ipv4("127.0.0.1"))
+        self.assertFalse(is_local_ipv4("192.168.99.99"))
+
+
+class LaunchProxiedTest(unittest.TestCase):
+    """launch_proxied 参数构造、冲突回退与出口校验。"""
+
+    NOTEPAD = Path(r"C:\Windows\System32\notepad.exe")
+
+    def setUp(self):
+        self.cleanup = []
+
+    def tearDown(self):
+        for item in self.cleanup:
+            item()
+
+    def _track(self, close_fn):
+        self.cleanup.append(close_fn)
+
+    def test_appends_proxy_args_and_keeps_user_args(self):
+        """追加三个代理参数，且不破坏用户原有 args。"""
+        captured = {}
+
+        def fake_popen(cmd, cwd=None, **kw):
+            captured["cmd"] = list(cmd)
+            captured["cwd"] = cwd
+            proc = mock.Mock()
+            proc.pid = 4242
+            proc.poll.return_value = 0
+            proc.wait.return_value = 0
+            return proc
+
+        with mock.patch.object(launcher.subprocess, "Popen", fake_popen):
+            handle = launcher.launch_proxied(
+                "127.0.0.1", str(self.NOTEPAD), ["--user-flag=1"],
+                workdir=None)
+        try:
+            port = handle.port
+            cmd = captured["cmd"]
+            self.assertEqual(cmd[0], str(self.NOTEPAD))
+            self.assertEqual(cmd[1], "--user-flag=1")
+            joined = " ".join(cmd[2:])
+            self.assertIn(f"--proxy-server=socks5://127.0.0.1:{port}", joined)
+            self.assertIn("--proxy-bypass-list=<-loopback>", joined)
+            self.assertIn("--disable-quic", joined)
+            self.assertEqual(handle.mode, "proxy")
+            self.assertGreater(port, 0)
+            self.assertIsNotNone(handle.relay)
+        finally:
+            handle.stop()
+
+    def test_user_proxy_server_falls_back_to_inject(self):
+        """用户已给 --proxy-server → 不覆盖，回退注入通道并给出原因。"""
+        with mock.patch.object(launcher, "launch_bound") as fake_bound:
+            fake_bound.return_value = mock.Mock(pid=1, poll=lambda: 0,
+                                                wait=lambda t=None: 0)
+            handle = launcher.launch_proxied(
+                "127.0.0.1", str(self.NOTEPAD),
+                ["--proxy-server=http://127.0.0.1:8118"])
+            self.assertEqual(handle.mode, "inject")
+            self.assertIn("--proxy-server", handle.note)
+            fake_bound.assert_called_once()
+        # 用户给 --no-proxy-server 同样回退
+        with mock.patch.object(launcher, "launch_bound") as fake_bound:
+            fake_bound.return_value = mock.Mock(pid=1, poll=lambda: 0,
+                                                wait=lambda t=None: 0)
+            handle = launcher.launch_proxied(
+                "127.0.0.1", str(self.NOTEPAD), ["--no-proxy-server"])
+            self.assertEqual(handle.mode, "inject")
+
+    def test_egress_unavailable_raises(self):
+        """出口 IP 不在本机网卡 → 启动前直接抛 EgressUnavailable。"""
+        with mock.patch.object(launcher.subprocess, "Popen") as fake_popen:
+            with self.assertRaises(relay_mod.EgressUnavailable):
+                launcher.launch_proxied("192.168.99.99", str(self.NOTEPAD),
+                                        [])
+            fake_popen.assert_not_called()
+
+    def test_detect_route_mode(self):
+        """Edge 目录 → proxy 且理由含特征文件；notepad → inject。"""
+        edge_dir = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application")
+        msedge = edge_dir / "msedge.exe"
+        if msedge.is_file():
+            mode, reason = launcher.explain_route_mode(msedge)
+            self.assertEqual(mode, "proxy")
+            self.assertTrue("chrome_elf.dll" in reason
+                            or "icudtl.dat" in reason
+                            or "特征文件" in reason, reason)
+        mode, reason = launcher.explain_route_mode(self.NOTEPAD)
+        self.assertEqual(mode, "inject", reason)
+        self.assertEqual(launcher.detect_route_mode(self.NOTEPAD), "inject")
+
+
+class StorageRouteCompatTest(unittest.TestCase):
+    """storage route 字段：向后兼容，旧配置不得被改写塞键。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="netpicker_route_"))
+        self._patcher = mock.patch.multiple(
+            storage,
+            CONFIG_DIR=self.tmp,
+            CONFIG_PATH=self.tmp / "config.json",
+        )
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_legacy_config_roundtrip_without_route_key(self):
+        """旧配置（无 route）读入再保存，文件不应多出 route 键。"""
+        legacy = {
+            "{GUID-A}": [{"name": "foo", "exe_path": r"D:\a\foo.exe",
+                          "args": []}],
+            storage.NAMES_KEY: {"{GUID-A}": "以太网"},
+        }
+        with open(storage.CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(legacy, f, ensure_ascii=False)
+
+        loaded = storage.load_config()
+        self.assertEqual(storage.get_route(loaded["{GUID-A}"][0]), "auto")
+        storage.save_config(loaded)
+
+        raw = json.loads(storage.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertNotIn("route", raw["{GUID-A}"][0],
+                         "旧条目保存后不应凭空多出 route 键")
+
+    def test_route_values(self):
+        app = {"name": "x", "exe_path": "x.exe", "route": "proxy"}
+        self.assertEqual(storage.get_route(app), "proxy")
+        self.assertEqual(storage.get_route({"name": "y"}), "auto")
+        self.assertEqual(storage.get_route({"route": "bogus"}), "auto")
+
+
+if __name__ == "__main__":
+    unittest.main()
