@@ -1,0 +1,274 @@
+"""应用族数据模型 + 静态发现引擎 单元级验证。
+
+覆盖：storage.__families 读写/删除/成员 route 三态/旧配置兼容；
+discovery 的 S1/S2/S3/S5/S8（全部离线，PowerShell 服务扫描 mock）。
+
+运行：C:\\Python312\\python.exe -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import discovery  # noqa: E402
+import launcher  # noqa: E402
+import storage  # noqa: E402
+
+NOTEPAD = Path(r"C:\Windows\System32\notepad.exe")
+
+
+def _copy_exe(src: Path, dst: Path) -> bool:
+    try:
+        shutil.copy2(src, dst)
+        return dst.is_file()
+    except OSError:
+        return False
+
+
+class FamilyStoreTest(unittest.TestCase):
+    """storage 族数据模型（纯函数，不碰真实配置文件）。"""
+
+    def setUp(self):
+        self.config = {}
+
+    def test_save_family_roundtrip_and_timestamps(self):
+        fid = storage.save_family(self.config, {
+            "name": "Demo",
+            "main_exe": r"D:\G\Demo.exe",
+            "icon_exe": r"D:\G\Demo.exe",
+            "members": [{"match": "path", "value": r"D:\G\DEMO.EXE",
+                         "label": "Demo 主程序", "source": "user",
+                         "confidence": "high"}],
+        })
+        self.assertTrue(fid.startswith("fam_") and len(fid) == 12, fid)
+        fam = storage.load_families(self.config)[fid]
+        self.assertEqual(fam["schema"], 1)
+        self.assertEqual(fam["main_exe"], r"d:\g\demo.exe", "main_exe 应小写化")
+        self.assertEqual(fam["members"][0]["value"], r"d:\g\demo.exe",
+                         "path 成员 value 应小写化")
+        self.assertNotIn("route", fam["members"][0], "成员缺省不写 route 键")
+        created = fam["created"]
+
+        # 更新同名族：id 不变、created 保留、updated 刷新
+        import time as _t
+        _t.sleep(0.01)
+        storage.save_family(self.config, {
+            "id": fid, "name": "Demo2", "main_exe": r"D:\G\Demo.exe",
+            "members": []})
+        fam2 = storage.load_families(self.config)[fid]
+        self.assertEqual(fam2["name"], "Demo2")
+        self.assertEqual(fam2["created"], created)
+        self.assertGreaterEqual(fam2["updated"], fam["updated"])
+
+    def test_delete_family_clears_app_reference(self):
+        fid = storage.save_family(self.config, {
+            "name": "X", "main_exe": r"D:\X\X.exe", "members": []})
+        storage.set_apps(self.config, "{GUID-A}", "以太网", [
+            {"name": "X", "exe_path": r"D:\X\X.exe", "args": [],
+             "family": fid},
+            {"name": "Y", "exe_path": r"D:\Y\Y.exe", "args": []},
+        ])
+        storage.delete_family(self.config, fid)
+        self.assertNotIn(fid, storage.load_families(self.config))
+        apps = self.config["{GUID-A}"]
+        self.assertNotIn("family", apps[0], "引用该族的应用应移除 family 键")
+        self.assertNotIn("family", apps[1])
+
+    def test_member_route_three_states(self):
+        member = {"match": "path", "value": "a.exe"}
+        self.assertEqual(storage.get_member_route(member), "family",
+                         "缺省应回 family")
+        self.assertEqual(storage.get_member_route({"route": "bogus"}), "family",
+                         "非法值应回 family")
+        self.assertEqual(storage.get_member_route({"route": "proxy"}), "proxy")
+        self.assertEqual(
+            storage.get_member_route({"route": "inject"}, "proxy"), "inject")
+
+        storage.set_member_route(member, "proxy")
+        self.assertEqual(member["route"], "proxy")
+        storage.set_member_route(member, "family")
+        self.assertNotIn("route", member, "family 应删除 route 键")
+        storage.set_member_route(member, "inject")
+        self.assertEqual(member["route"], "inject")
+        storage.set_member_route(member, "auto")
+        self.assertNotIn("route", member, "auto 应删除 route 键")
+        with self.assertRaises(ValueError):
+            storage.set_member_route(member, "bogus")
+
+    def test_family_for_app(self):
+        self.assertEqual(storage.family_for_app({"family": "fam_1"}), "fam_1")
+        self.assertIsNone(storage.family_for_app({"name": "x"}))
+        self.assertIsNone(storage.family_for_app({"family": ""}))
+        self.assertIsNone(storage.family_for_app(None))
+
+    def test_legacy_config_without_families(self):
+        legacy = {
+            "{GUID-A}": [{"name": "foo", "exe_path": r"D:\a\foo.exe",
+                          "args": []}],
+            storage.NAMES_KEY: {"{GUID-A}": "以太网"},
+        }
+        self.assertEqual(storage.load_families(legacy), {})
+        fid = storage.save_family(legacy, {"name": "F",
+                                           "main_exe": r"D:\F\F.exe",
+                                           "members": []})
+        self.assertIn(fid, legacy[storage.FAMILIES_KEY])
+        self.assertEqual(legacy["{GUID-A}"][0]["name"], "foo", "旧条目不受影响")
+        # 空 __families 也能往返序列化
+        empty = {storage.FAMILIES_KEY: {}}
+        text = json.dumps(empty, ensure_ascii=False)
+        self.assertEqual(json.loads(text), empty)
+
+
+class FamilyStorageFileTest(unittest.TestCase):
+    """save_config 落盘往返（含 __families）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="netpicker_fam_"))
+        self._patcher = mock.patch.multiple(
+            storage, CONFIG_DIR=self.tmp,
+            CONFIG_PATH=self.tmp / "config.json")
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_save_load_family_file_roundtrip(self):
+        config = storage.load_config()
+        fid = storage.save_family(config, {
+            "name": "F", "main_exe": r"D:\F\F.exe",
+            "members": [{"match": "service", "value": "FSvc",
+                         "confidence": "high"}]})
+        storage.save_config(config)
+        loaded = storage.load_config()
+        self.assertIn(fid, loaded[storage.FAMILIES_KEY])
+        self.assertEqual(loaded[storage.FAMILIES_KEY][fid]["members"][0]
+                         ["value"], "FSvc")
+
+
+class DiscoveryTest(unittest.TestCase):
+    """discovery：S1/S2/S3/S5/S8 全离线。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="netpicker_disc_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._svc_patch = mock.patch.object(discovery, "_ps_services",
+                                            return_value=[])
+        self._svc_patch.start()
+        self.addCleanup(self._svc_patch.stop)
+
+    def _make_main(self) -> Path:
+        main = self.tmp / "app_main.exe"
+        if not _copy_exe(NOTEPAD, main):
+            self.skipTest("无法复制 notepad.exe 作样本")
+        return main
+
+    def test_s1_s2_s3_same_dir_same_publisher(self):
+        main = self._make_main()
+        side = self.tmp / "app_side.exe"
+        _copy_exe(NOTEPAD, side)          # 同发布者版本信息
+        (self.tmp / "readme.txt").write_text("x", encoding="utf-8")
+
+        result = discovery.discover_family(str(main))
+        labels = {m.label for m in result.members}
+        self.assertIn("app_main 主程序", labels)
+        self.assertIn("app_side", labels)
+        main_members = [m for m in result.members if m.label.endswith("主程序")]
+        side_members = [m for m in result.members if m.label == "app_side"]
+        self.assertEqual(main_members[0].match, "path")
+        self.assertEqual(main_members[0].source, "user")
+        self.assertEqual(main_members[0].confidence, "high")
+        self.assertEqual(side_members[0].source, "version_info")
+        self.assertEqual(side_members[0].confidence, "high")
+        self.assertEqual(result.main_exe, str(main))
+        self.assertEqual(result.members, sorted(
+            result.members, key=discovery._member_sort_key), "成员应已排序")
+
+    def test_noise_names_excluded(self):
+        main = self._make_main()
+        for name in ("uninstall.exe", "update.exe", "setup_helper.exe",
+                     "Crashpad.exe"):
+            _copy_exe(NOTEPAD, self.tmp / name)
+        result = discovery.discover_family(str(main))
+        lowered = {m.value.rsplit("\\", 1)[-1] for m in result.members}
+        for noise in ("uninstall.exe", "update.exe", "setup_helper.exe",
+                      "crashpad.exe"):
+            self.assertNotIn(noise, lowered, f"{noise} 应被噪音规则排除")
+
+    def test_system_dir_excluded(self):
+        """主程序位于 System32 时，同目录样本全部被系统目录规则排除。"""
+        self.assertTrue(discovery._is_system_path(
+            r"C:\Windows\System32\notepad.exe"))
+        result = discovery.discover_family(str(NOTEPAD))
+        self.assertEqual(len(result.members), 1,
+                         "系统目录下不应产生同目录成员")
+        self.assertEqual(result.members[0].match, "path")
+
+    def test_webview2_marker_sets_verify(self):
+        main = self._make_main()
+        side = self.tmp / "app_side.exe"
+        _copy_exe(NOTEPAD, side)
+        (self.tmp / "WebView2Loader.dll").write_bytes(b"MZ")
+
+        result = discovery.discover_family(str(main))
+        by_label = {m.label: m for m in result.members}
+        self.assertEqual(by_label["app_main 主程序"].channel in ("proxy",
+                                                                 "inject"),
+                         True, "主程序本身不因 WebView2 标 verify")
+        side_member = by_label["app_side"]
+        self.assertEqual(side_member.channel, "verify")
+        self.assertIn("WebView2", side_member.channel_reason)
+
+    def test_service_scan_filters_outside(self):
+        main = self._make_main()
+        inside = self.tmp / "svc.exe"
+        _copy_exe(NOTEPAD, inside)
+        outside = Path(r"C:\Windows\System32\notepad.exe")
+        discovery._ps_services.return_value = [
+            {"Name": "InsideSvc", "PathName": f'"{inside}" -run'},
+            {"Name": "OutsideSvc", "PathName": f'"{outside}"'},
+        ]
+        result = discovery.discover_family(str(main))
+        services = [m for m in result.members if m.match == "service"]
+        self.assertEqual([m.value for m in services], ["InsideSvc"],
+                         "只有落在主程序目录内的服务入选")
+        self.assertEqual(services[0].source, "service")
+        self.assertEqual(services[0].confidence, "high")
+
+    def test_channel_follows_explain_route_mode(self):
+        main = self._make_main()
+        side = self.tmp / "app_side.exe"
+        _copy_exe(NOTEPAD, side)
+        with mock.patch.object(launcher, "explain_route_mode",
+                               return_value=("proxy", "固定理由")):
+            result = discovery.discover_family(str(main))
+        for member in result.members:
+            self.assertEqual(member.channel, "proxy")
+            self.assertIn("固定理由", member.channel_reason)
+
+    def test_never_raises_on_bad_input(self):
+        result = discovery.discover_family("")
+        self.assertTrue(result.warnings)
+        result = discovery.discover_family(r"D:\not\exist\app.exe")
+        self.assertTrue(result.warnings)
+        self.assertEqual(result.members, [])
+
+    def test_member_to_schema(self):
+        member = discovery.Member(match="path", value=r"d:\a\a.exe",
+                                  label="a", confidence="high", route="proxy")
+        schema = member.to_schema()
+        self.assertEqual(schema["route"], "proxy")
+        self.assertNotIn("channel", schema, "展示字段不写入 schema")
+
+
+if __name__ == "__main__":
+    unittest.main()

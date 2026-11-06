@@ -2,24 +2,35 @@
 
 结构（以网卡稳定标识 InterfaceGuid 为主键）：
 {
-  "<guid>": [{"name": "...", "exe_path": "...", "args": ["..."]}],
-  "__adapter_names": {"<guid>": "以太网"}
+  "<guid>": [{"name": "...", "exe_path": "...", "args": []}],
+  "__adapter_names": {"<guid>": "以太网"},
+  "__families": {"fam_xxxxxxxx": {...}}        # 应用族（可选，见 §4 设计文档）
 }
 加载时若按 GUID 找不到，则回退按网卡名称匹配。
+族函数只操作传入的 config dict，不自行读写文件。
 """
 from __future__ import annotations
 
 import json
 import os
+import time
+import uuid
 from pathlib import Path
 
 CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "NetPicker"
 CONFIG_PATH = CONFIG_DIR / "config.json"
 
 NAMES_KEY = "__adapter_names"  # 保留键：记录 guid → 网卡名称，用于回退匹配
+FAMILIES_KEY = "__families"     # 保留键：应用族 {fid: family}
 
 ROUTE_KEY = "route"  # 应用可选字段："auto" | "inject" | "proxy"（缺省 auto）
 VALID_ROUTES = ("auto", "inject", "proxy")
+
+FAMILY_KEY = "family"           # 应用条目可选字段：所属族 id
+MEMBER_ROUTES = ("family", "inject", "proxy")   # 成员通道三态（缺省 family）
+MEMBER_MATCHES = ("path", "prefix", "name", "cmdline", "service")
+CONFIDENCES = ("high", "medium", "low")
+FAMILY_SCHEMA = 1
 
 
 def get_route(app: dict) -> str:
@@ -86,3 +97,126 @@ def set_apps(config: dict, adapter_id: str, adapter_name: str, apps: list) -> No
     names = config.setdefault(NAMES_KEY, {})
     if isinstance(names, dict):
         names[adapter_id] = adapter_name
+
+
+# ---- 应用族（__families） ----------------------------------------------
+# 全部纯函数：只操作传入的 config dict，不做文件 IO。
+
+def _normalize_member(member: dict) -> dict:
+    """规范化成员条目：path/name 的 value 小写；校验 match/confidence。
+
+    非法 match 抛 ValueError；非法 confidence 回退 low。
+    route 键仅在显式 inject/proxy 时保留（缺省即跟随族）。
+    """
+    if not isinstance(member, dict):
+        raise ValueError(f"成员必须是 dict，得到 {type(member).__name__}")
+    item = dict(member)
+    match = item.get("match", "path")
+    if match not in MEMBER_MATCHES:
+        raise ValueError(f"非法 match：{match!r}（可选 {'/'.join(MEMBER_MATCHES)}）")
+    item["match"] = match
+    value = str(item.get("value") or "")
+    if match in ("path", "name"):
+        value = value.lower()
+    item["value"] = value
+    if item.get("confidence") not in CONFIDENCES:
+        item["confidence"] = "low"
+    item.setdefault("label", Path(value).stem if value else value)
+    item.setdefault("source", "user")
+    item.setdefault("enabled", item["confidence"] != "low")
+    route = item.get(ROUTE_KEY)
+    if route not in ("inject", "proxy"):
+        item.pop(ROUTE_KEY, None)   # 缺省=跟随族，不写键
+    return item
+
+
+def load_families(config: dict) -> dict:
+    """取全部应用族；无该键或格式异常时返回空 dict（不写入 config）。"""
+    if not isinstance(config, dict):
+        return {}
+    families = config.get(FAMILIES_KEY)
+    return families if isinstance(families, dict) else {}
+
+
+def save_family(config: dict, family: dict) -> str:
+    """新增或更新一个应用族，返回族 id。
+
+    - id 缺失时生成 `fam_` + uuid4 前 8 位；
+    - 已存在的族保留原 created，刷新 updated（秒级时间戳）；
+    - 成员经 _normalize_member 规范化（path/name 小写、缺省不写 route）。
+    """
+    if not isinstance(family, dict):
+        raise ValueError(f"族必须是 dict，得到 {type(family).__name__}")
+    fam = dict(family)
+    fid = str(fam.get("id") or "").strip()
+    if not fid:
+        fid = "fam_" + uuid.uuid4().hex[:8]
+    fam["id"] = fid
+    fam["schema"] = FAMILY_SCHEMA
+
+    members = fam.get("members") or []
+    if not isinstance(members, list):
+        raise ValueError("family.members 必须是列表")
+    fam["members"] = [_normalize_member(m) for m in members]
+
+    main_exe = fam.get("main_exe")
+    if isinstance(main_exe, str):
+        fam["main_exe"] = main_exe.lower()
+    if not fam.get("name"):
+        fam["name"] = Path(str(fam.get("main_exe") or fid)).stem
+
+    now = int(time.time())
+    families = config.setdefault(FAMILIES_KEY, {})
+    existing = families.get(fid) if isinstance(families.get(fid), dict) else {}
+    fam["created"] = existing.get("created", now)
+    fam["updated"] = now
+    families[fid] = fam
+    return fid
+
+
+def delete_family(config: dict, fid: str) -> None:
+    """删除族，并清掉所有引用它的应用条目的 family 键。"""
+    if not isinstance(config, dict):
+        return
+    families = config.get(FAMILIES_KEY)
+    if isinstance(families, dict):
+        families.pop(fid, None)
+    for key, apps in config.items():
+        if key.startswith("__") or not isinstance(apps, list):
+            continue
+        for app in apps:
+            if isinstance(app, dict) and app.get(FAMILY_KEY) == fid:
+                app.pop(FAMILY_KEY, None)
+
+
+def get_member_route(member: dict, family_route: str = "family") -> str:
+    """成员的通道意图："inject" / "proxy" / "family"（跟随族）。
+
+    成员无 route 键或值非法 → 返回 family_route（缺省 "family"）；
+    family_route 本身非法时也回 "family"。
+    """
+    route = member.get(ROUTE_KEY) if isinstance(member, dict) else None
+    if route in ("inject", "proxy"):
+        return route
+    return family_route if family_route in MEMBER_ROUTES else "family"
+
+
+def set_member_route(member: dict, route: str) -> None:
+    """写成员通道：family/auto → 删除键（缺省即跟随族）；非法值抛 ValueError。"""
+    if not isinstance(member, dict):
+        raise ValueError(f"成员必须是 dict，得到 {type(member).__name__}")
+    if route not in MEMBER_ROUTES and route != "auto":
+        raise ValueError(f"非法成员 route：{route!r}（可选 family/auto/"
+                         f"{'/'.join(MEMBER_ROUTES)}）")
+    if route in ("family", "auto"):
+        member.pop(ROUTE_KEY, None)
+    else:
+        member[ROUTE_KEY] = route
+
+
+def family_for_app(app: dict) -> str | None:
+    """应用条目所属族 id；未设置返回 None。"""
+    if not isinstance(app, dict):
+        return None
+    fid = app.get(FAMILY_KEY)
+    return fid if isinstance(fid, str) and fid else None
