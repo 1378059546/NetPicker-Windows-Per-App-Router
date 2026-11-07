@@ -17,6 +17,7 @@ import chrome
 import discovery
 import family_sentinel
 import launcher
+import netpref
 import storage
 import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
@@ -985,6 +986,19 @@ class NetPickerApp(TkinterDnD.Tk):
                                font=theme.FONT_BTN_BIG)
         refresh_btn.pack(side="left", padx=(0, 10))
 
+        # IPv4 优先芯片：注入通道只绑得住 IPv4，绑到没有全局 IPv6 的网卡时
+        # 双栈应用会从默认线路走 IPv6。开这个开关把系统前缀策略改成 IPv4
+        # 优先，应用就落回 IPv4 —— 不用装驱动，一条命令可逆。
+        self._v4pref_on = False
+        self._v4pref_btn = flat_btn("IPv4 优先·关", self._toggle_ipv4_prefer,
+                                    theme.TITLEBAR_BTN_HOVER, padx=12, pady=6)
+        self._v4pref_btn.pack(side="left", padx=(0, 10))
+        self._v4pref_btn.unbind("<Enter>")
+        self._v4pref_btn.unbind("<Leave>")
+        self._paint_v4pref(False)
+        # 读前缀策略要起一次 netsh，等窗口出来再做，别拖慢首屏
+        self.after(800, self._refresh_v4pref_async)
+
         for key, label in (("launcher", "启动器"), ("monitor", "流量监控")):
             btn = tk.Button(
                 btns, text=label, font=theme.FONT_BTN, bd=0, cursor="hand2",
@@ -1033,6 +1047,54 @@ class NetPickerApp(TkinterDnD.Tk):
                 fg=theme.TEXT if active else theme.TEXT_DIM,
                 activebackground="#343d4d", activeforeground=theme.TEXT,
             )
+
+    # ---- IPv4 优先开关 --------------------------------------------------
+
+    def _paint_v4pref(self, state: bool, hint: bool = False) -> None:
+        """芯片配色：开=强调色实心，建议开启=橙色，关=低对比。"""
+        self._v4pref_on = state
+        if state:
+            text, bg, fg = "IPv4 优先·开", theme.ACCENT, "#0b1220"
+        elif hint:
+            text, bg, fg = ("IPv4 优先·建议开启",
+                            theme.RISK_COLOR["wrong_idle"], "#1a1205")
+        else:
+            text, bg, fg = "IPv4 优先·关", theme.TITLEBAR_BTN_BG, theme.TEXT_DIM
+        self._v4pref_btn.configure(text=text, bg=bg, fg=fg,
+                                   activebackground=bg, activeforeground=fg)
+
+    def _refresh_v4pref_async(self) -> None:
+        def worker():
+            state = netpref.is_ipv4_preferred()
+            self._ui(lambda: self._paint_v4pref(state))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_ipv4_prefer(self) -> None:
+        """切换系统前缀策略（需管理员），完成后按真实状态回读。"""
+        target = not getattr(self, "_v4pref_on", False)
+
+        def worker():
+            ok, msg = netpref.set_ipv4_preferred(target)
+            # 失败时也要按真实状态回读，避免芯片画出与实际相反的状态
+            state = netpref.is_ipv4_preferred()
+            self._ui(lambda: self._after_toggle_v4pref(ok, msg, state))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_toggle_v4pref(self, ok: bool, msg: str, state: bool) -> None:
+        self._paint_v4pref(state)
+        self.status_var.set(msg)
+        if not ok:
+            messagebox.showwarning("IPv4 优先", msg, parent=self)
+
+    def _hint_ipv6_leak(self, iface: str) -> None:
+        """绑定网卡没有全局 IPv6：说清这是 IPv6 绑不住，不是注入没生效。"""
+        if getattr(self, "_v4pref_on", False):
+            return
+        self._paint_v4pref(False, hint=True)
+        self.status_var.set(
+            f"{iface} 没有全局 IPv6：该应用的 IPv6 连接会从默认线路泄漏，"
+            "点标题栏「IPv4 优先」可让它改走 IPv4 并被绑定")
 
     def _build_body(self) -> None:
         container = tk.Frame(self, bg=theme.BG)
@@ -1508,6 +1570,8 @@ class NetPickerApp(TkinterDnD.Tk):
                 mode = detect_route_mode(exe_path)
             else:
                 mode = route
+            if mode == "inject" and netpref.needs_ipv4_preference(adapter.name):
+                self._ui(lambda: self._hint_ipv6_leak(adapter.name))
             try:
                 if mode == "proxy":
                     handle = launch_proxied(
