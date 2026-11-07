@@ -13,18 +13,34 @@ import re
 import shlex
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import psutil
 
 from relay import EgressUnavailable, SocksRelay, is_local_ipv4
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+# 代理通道的独立配置目录根：每个（应用, 网卡）一套，避免与用户日常
+# profile 共用而触发 Chromium 的单实例命令行转发（转发后 --proxy-server
+# 被整包丢弃，实测确认）。
+PROFILE_ROOT = (Path(os.environ.get("LOCALAPPDATA") or Path.home())
+                / "NetPicker" / "profiles")
+
+# 活跃代理端口 → (应用 exe 小写, 源 IP)。监控线程按端口把中继连接归给
+# 绑定应用；端口释放后立即移除。
+_RELAY_REGISTRY: dict = {}
+
+_ILLEGAL_NAME_RE = re.compile(r"[^0-9a-z._-]+")
 
 # ForceBindIP 组件目录（开发态：项目根下 assets/）
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 FORCEBIND32 = ASSETS_DIR / "ForceBindIP.exe"
 FORCEBIND64 = ASSETS_DIR / "ForceBindIP64.exe"
 
+# 代理通道强制独立浏览器配置目录，绕开 Chromium 单实例转发（见 PROFILE_ROOT）。
 # Chromium 系特征文件。chrome_elf.dll / chrome_100_percent.pak 是
 # Chromium 专属，在 exe 同目录即可采信；icudtl.dat 太通用（Windows
 # System32 也自带），仅在版本号命名的子目录（Chromium 安装布局）中采信。
@@ -43,24 +59,49 @@ class LaunchHandle:
     """统一启动句柄：两种通道共用。
 
     mode: "proxy"（本地 SOCKS5 中继）或 "inject"（ForceBindIP 注入）
-    relay: 代理通道才有；stop() 由 launcher 自动在子进程退出后调用，
-    但应用退出时应显式调用 stop_all 提前关停。
+    relay: 代理通道才有；子进程退出后由内嵌 watchdog 自动 stop()，
+    NetPicker 退出时由 stop_all()/_on_close 显式关停。stop() 只关代理，
+    不结束目标进程——收进程树走 terminate_tree()。
     """
     mode: str
     proc: subprocess.Popen
     relay: SocksRelay | None = None
     port: int = 0
     note: str = ""
+    app_exe: str = ""                 # 目标 exe 绝对路径（英文名供监控归因）
+    profile_dir: Path | None = None   # 代理通道的独立配置目录
+    profile_created: bool = False     # 本次启动是否新建了该目录
+    source_ip: str = ""               # 中继出口网卡 IP
     _watchdog_started: bool = field(default=False, repr=False)
 
     @property
     def pid(self) -> int:
         return self.proc.pid
 
+    @property
+    def exe_path(self) -> str:
+        """兼容旧调用方的别名，等同 app_exe。"""
+        return self.app_exe
+
+    @property
+    def profile(self) -> str:
+        """兼容旧调用方的别名：配置目录的字符串形式，无则空串。"""
+        return str(self.profile_dir) if self.profile_dir is not None else ""
+
+    def alive(self) -> bool:
+        """启动出来的进程是否还活着（不代表它仍是有效的前台实例）。"""
+        return self.proc.poll() is None
+
     def stop(self) -> None:
-        """关停代理通道（幂等）；不杀子进程本身。"""
+        """关停代理通道（幂等）；不结束目标进程。"""
         if self.relay is not None:
             self.relay.stop()
+        if self.port:
+            _RELAY_REGISTRY.pop(self.port, None)
+
+    def terminate_tree(self) -> int:
+        """结束该次启动的进程树，返回被处理的进程数。"""
+        return kill_tree(self.proc.pid)
 
 
 def _version_fields(exe_path: Path) -> tuple:
@@ -278,14 +319,177 @@ def _check_proxy_args(args: list) -> str | None:
     return None
 
 
+# ---- 独立浏览器配置目录 ------------------------------------------------
+
+def _profile_path(exe_path, iface_id: str = "") -> Path:
+    """纯路径计算（不落盘）：<exe stem>-<iface 前 8 位>。"""
+    stem = Path(str(exe_path)).stem.lower()
+    stem = _ILLEGAL_NAME_RE.sub("-", stem).strip("-._") or "app"
+    suffix = re.sub(r"[^0-9a-zA-Z]", "", iface_id or "")[:8].lower()
+    return PROFILE_ROOT / (f"{stem}-{suffix}" if suffix else stem)
+
+
+def profile_dir_for(exe_path, iface_id: str = "") -> Path:
+    """返回该应用/网卡专用的配置目录，不存在则创建。"""
+    path = _profile_path(exe_path, iface_id)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _has_user_data_dir(args: list) -> bool:
+    return any(str(a).startswith("--user-data-dir") for a in args or [])
+
+
+# ---- 中继登记表（监控归因用） ------------------------------------------
+
+def relay_map() -> dict:
+    """返回当前活跃代理端口的快照；监控线程按此把中继连接归给绑定应用。"""
+    return dict(_RELAY_REGISTRY)
+
+
+# ---- relay / 启动句柄登记表 --------------------------------------------
+# 作用：①同一应用只允许一个存活代理实例（堵住 stub 连点与 relay 泄漏）；
+# ②窗口关闭时一次性停掉所有中继，不留监听端口。
+
+_REGISTRY_LOCK = threading.Lock()
+_REGISTRY: dict = {}          # pid → LaunchHandle
+
+
+def register_handle(handle: LaunchHandle) -> None:
+    with _REGISTRY_LOCK:
+        _REGISTRY[handle.pid] = handle
+
+
+def unregister_handle(handle: LaunchHandle) -> None:
+    with _REGISTRY_LOCK:
+        _REGISTRY.pop(handle.pid, None)
+
+
+def active_handles() -> list:
+    """当前登记表快照（已退出的同类实例会被顺手清理）。"""
+    with _REGISTRY_LOCK:
+        dead = [pid for pid, h in _REGISTRY.items()
+                if h.proc.poll() is not None]
+        for pid in dead:
+            _REGISTRY.pop(pid, None)
+        return list(_REGISTRY.values())
+
+
+def find_active(exe_path) -> LaunchHandle | None:
+    """按 exe 路径找存活的代理实例（大小写不敏感）。"""
+    key = str(exe_path or "").lower()
+    for handle in active_handles():
+        if handle.exe_path.lower() == key:
+            return handle
+    return None
+
+
+def stop_all() -> None:
+    """停掉登记表里所有中继（不杀进程本身），并清空登记。"""
+    with _REGISTRY_LOCK:
+        handles = list(_REGISTRY.values())
+        _REGISTRY.clear()
+    for handle in handles:
+        try:
+            handle.stop()
+        except Exception:
+            pass
+
+
+# ---- 启动自检 ----------------------------------------------------------
+
+def _cmdline_has_proxy(cmdline: str, port: int) -> bool:
+    """进程命令行是否带本 relay 的 proxy 参数（兼容带引号写法）。"""
+    return ("--proxy-server" in cmdline
+            and f"socks5://127.0.0.1:{port}" in cmdline)
+
+
+def _verify_launch(handle: LaunchHandle, timeout: float = 3.0) -> tuple:
+    """校验代理参数是否真的作用到了浏览器进程树。
+
+    返回 (ok, reason)。判定：启动后 timeout 内，Popen 进程仍存活，
+    且其进程树里存在带本 relay 端口 proxy 参数的进程。
+    stub 早退（复用了已有实例）会在这里被抓住。
+    """
+    if handle.mode != "proxy" or handle.relay is None:
+        return True, ""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if handle.proc.poll() is not None:
+            return False, ("浏览器进程已提前退出：可能复用了已有的 Edge/Chrome "
+                           "实例，代理参数未生效。请先退出该浏览器再试。")
+        try:
+            root = psutil.Process(handle.proc.pid)
+            candidates = [root]
+            try:
+                candidates += root.children(recursive=True)
+            except psutil.Error:
+                pass
+            for proc in candidates:
+                try:
+                    cmd = " ".join(proc.cmdline())
+                except (psutil.Error, OSError):
+                    continue
+                if _cmdline_has_proxy(cmd, handle.port):
+                    return True, ""
+        except psutil.Error:
+            pass
+        time.sleep(0.2)
+    return False, (f"启动后 {timeout:.0f} 秒内未检测到代理参数生效，"
+                   f"已停止本地中继以避免流量静默走默认线路。")
+
+
+# ---- 进程树清理 --------------------------------------------------------
+
+def kill_tree(pid: int, timeout: float = 5.0) -> int:
+    """结束指定进程及其全部子孙，返回被处理的进程数。
+
+    先 terminate 等 timeout，仍未退出的再 kill。psutil 报错/进程已消失
+    时返回 0，绝不抛出（调用方可能是 UI 线程）。
+    """
+    try:
+        parent = psutil.Process(int(pid))
+        procs = parent.children(recursive=True) + [parent]
+    except Exception:
+        return 0
+
+    handled = []
+    me = os.getpid()
+    for proc in procs:
+        try:
+            if proc.pid == me:
+                continue
+            proc.terminate()
+            handled.append(proc)
+        except Exception:
+            continue
+    if not handled:
+        return 0
+    try:
+        _gone, still = psutil.wait_procs(handled, timeout=timeout)
+    except Exception:
+        still = handled
+    for proc in still:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return len(handled)
+
+
 def launch_proxied(ip: str, exe_path: str, args: list,
-                   workdir: str | None = None) -> LaunchHandle:
+                   workdir: str | None = None,
+                   verify: bool = False,
+                   iface_id: str = "") -> LaunchHandle:
     """经本地 SOCKS5 中继启动 Chromium 系应用（代理通道）。
 
-    启动 SocksRelay(ip) 并为子进程追加 --proxy-server 等参数；子进程
-    退出后由守护线程自动 relay.stop()。出口 IP 不在本机网卡时抛
-    EgressUnavailable（第一道闸：网卡不存在直接失败）。用户已自带
-    --proxy-server / --no-proxy-server 时不覆盖，回退注入通道。
+    - 强制独立 --user-data-dir（用户自带则不覆盖）：绕开单实例转发，
+      Popen 出来的是真实浏览器主进程、relay 寿命与浏览器一致；
+    - 同一 exe 已有存活代理实例时拒绝重复启动（避免 relay 泄漏）；
+    - verify=True 时在 launcher 侧同步自检进程树里的代理参数（会阻塞
+      最多 3 秒，默认关闭；用户可见的启动自检在 app 侧做）；
+    - 出口 IP 不在本机网卡、本地端口起不来时抛 EgressUnavailable；
+    - 用户已带 --proxy-server / --no-proxy-server 时回退注入通道。
     """
     target = Path(exe_path)
     if not target.is_file():
@@ -294,18 +498,48 @@ def launch_proxied(ip: str, exe_path: str, args: list,
     conflict = _check_proxy_args(args)
     if conflict:
         proc = launch_bound(ip, exe_path, args, workdir=workdir)
-        return LaunchHandle(mode="inject", proc=proc, note=conflict)
+        return LaunchHandle(mode="inject", proc=proc, note=conflict,
+                            app_exe=str(target), source_ip=ip)
 
     if not is_local_ipv4(ip):
         raise EgressUnavailable(
             f"出口 IP {ip} 不属于本机任何网卡，无法启动（网卡可能已断开）")
 
-    relay = SocksRelay(ip)
-    port = relay.start()
+    existing = find_active(target)
+    if existing is not None:
+        raise LauncherError(
+            f"{target.name} 已有受管的代理实例在运行（PID {existing.pid}）。"
+            f"请先结束它或改用「结束进程树」。")
 
-    extra = [
+    relay = SocksRelay(ip)
+    try:
+        port = relay.start()
+    except OSError as exc:          # relay 内部也已转换，这里是第二道兜底
+        relay.stop()
+        raise EgressUnavailable(f"无法在 {ip} 上启动本地代理：{exc}") from exc
+
+    profile_dir = None
+    profile_created = False
+    if not _has_user_data_dir(args):
+        profile_dir = _profile_path(target, iface_id)
+        profile_created = not profile_dir.is_dir()
+        try:
+            profile_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            relay.stop()
+            raise LauncherError(
+                f"无法创建独立配置目录 {profile_dir}：{exc}") from exc
+
+    extra = []
+    if profile_dir is not None:
+        extra.append(f"--user-data-dir={profile_dir}")
+    extra += [
         f"--proxy-server=socks5://127.0.0.1:{port}",
         "--proxy-bypass-list=<-loopback>",
+        "--disable-background-mode",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--new-window",
     ]
     if not any(str(a).startswith("--disable-quic") for a in args or []):
         extra.append("--disable-quic")
@@ -313,12 +547,25 @@ def launch_proxied(ip: str, exe_path: str, args: list,
 
     cwd = workdir if workdir and os.path.isdir(workdir) else str(target.parent)
     try:
-        proc = subprocess.Popen(cmd, cwd=cwd)
+        proc = subprocess.Popen(cmd, cwd=cwd, creationflags=CREATE_NO_WINDOW)
     except OSError as exc:
         relay.stop()
         raise LauncherError(f"代理通道启动失败：{exc}") from exc
 
-    handle = LaunchHandle(mode="proxy", proc=proc, relay=relay, port=port)
+    handle = LaunchHandle(mode="proxy", proc=proc, relay=relay, port=port,
+                          app_exe=str(target), profile_dir=profile_dir,
+                          profile_created=profile_created, source_ip=ip)
+    _RELAY_REGISTRY[port] = (str(target).lower(), ip)
+
+    if verify:
+        ok, reason = _verify_launch(handle)
+        if not ok:
+            relay.stop()
+            _RELAY_REGISTRY.pop(port, None)
+            kill_tree(proc.pid)
+            raise LauncherError(reason)
+
+    register_handle(handle)
 
     def _watchdog():
         try:
@@ -326,6 +573,8 @@ def launch_proxied(ip: str, exe_path: str, args: list,
         except Exception:
             pass
         relay.stop()
+        _RELAY_REGISTRY.pop(port, None)
+        unregister_handle(handle)
 
     threading.Thread(target=_watchdog, daemon=True,
                      name=f"relay-watchdog-{proc.pid}").start()

@@ -9,7 +9,9 @@ storage route 字段向后兼容、stop 幂等与端口释放。
 from __future__ import annotations
 
 import json
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -202,8 +204,11 @@ class LaunchProxiedTest(unittest.TestCase):
         self.cleanup.append(close_fn)
 
     def test_appends_proxy_args_and_keeps_user_args(self):
-        """追加三个代理参数，且不破坏用户原有 args。"""
+        """代理通道：追加 proxy 参数 + 独立 profile，且不破坏用户 args。"""
         captured = {}
+        tmp_root = Path(tempfile.mkdtemp(prefix="np_profiles_"))
+        self._track(lambda: shutil.rmtree(tmp_root, ignore_errors=True))
+        self._track(launcher.stop_all)
 
         def fake_popen(cmd, cwd=None, **kw):
             captured["cmd"] = list(cmd)
@@ -214,10 +219,11 @@ class LaunchProxiedTest(unittest.TestCase):
             proc.wait.return_value = 0
             return proc
 
-        with mock.patch.object(launcher.subprocess, "Popen", fake_popen):
+        with mock.patch.object(launcher, "PROFILE_ROOT", tmp_root), \
+                mock.patch.object(launcher.subprocess, "Popen", fake_popen):
             handle = launcher.launch_proxied(
                 "127.0.0.1", str(self.NOTEPAD), ["--user-flag=1"],
-                workdir=None)
+                workdir=None, verify=False)
         try:
             port = handle.port
             cmd = captured["cmd"]
@@ -227,11 +233,187 @@ class LaunchProxiedTest(unittest.TestCase):
             self.assertIn(f"--proxy-server=socks5://127.0.0.1:{port}", joined)
             self.assertIn("--proxy-bypass-list=<-loopback>", joined)
             self.assertIn("--disable-quic", joined)
+            self.assertIn("--user-data-dir=", joined, "必须强制独立 profile")
+            self.assertIn("--disable-background-mode", joined)
+            self.assertIn("--no-first-run", joined)
+            self.assertIn("--no-default-browser-check", joined)
+            self.assertIn("--new-window", joined)
+            expected = tmp_root / "notepad"
+            self.assertEqual(Path(handle.profile), expected)
+            self.assertTrue(Path(handle.profile).is_dir(), "profile 目录应已创建")
+            self.assertTrue(handle.profile_created, "首次启动应标记为新建")
+            self.assertEqual(handle.app_exe, str(self.NOTEPAD))
+            self.assertEqual(handle.source_ip, "127.0.0.1")
             self.assertEqual(handle.mode, "proxy")
             self.assertGreater(port, 0)
             self.assertIsNotNone(handle.relay)
+            self.assertEqual(handle.exe_path, str(self.NOTEPAD))
         finally:
             handle.stop()
+
+    def test_user_supplied_profile_respected(self):
+        """用户自带 --user-data-dir → 尊重不覆盖，也不额外追加首启参数。"""
+        captured = {}
+        self._track(launcher.stop_all)
+
+        def fake_popen(cmd, cwd=None, **kw):
+            captured["cmd"] = list(cmd)
+            proc = mock.Mock()
+            proc.pid = 4343
+            proc.poll.return_value = 0
+            return proc
+
+        with mock.patch.object(launcher.subprocess, "Popen", fake_popen):
+            handle = launcher.launch_proxied(
+                "127.0.0.1", str(self.NOTEPAD),
+                ["--user-data-dir=C:\\myprofile"], verify=False)
+        try:
+            joined = " ".join(captured["cmd"])
+            self.assertEqual(joined.count("--user-data-dir"), 1, joined)
+            self.assertIn("--user-data-dir=C:\\myprofile", joined)
+            self.assertEqual(handle.profile, "")
+        finally:
+            handle.stop()
+
+    def test_profile_dir_naming_uses_iface_prefix(self):
+        """profile_dir_for：<stem>-<iface 前 8 位>，非法字符被规整。"""
+        tmp_root = Path(tempfile.mkdtemp(prefix="np_profiles_"))
+        self._track(lambda: shutil.rmtree(tmp_root, ignore_errors=True))
+        with mock.patch.object(launcher, "PROFILE_ROOT", tmp_root):
+            path = launcher.profile_dir_for(
+                r"D:\Apps\My Browser.exe", "{3A7F1C2E-9B4D-4E5F}")
+            self.assertEqual(path.name, "my-browser-3a7f1c2e")
+            self.assertTrue(path.is_dir())
+            self.assertEqual(launcher.profile_dir_for(
+                r"D:\Apps\My Browser.exe").name, "my-browser")
+
+    def test_relay_map_tracks_live_port(self):
+        """relay_map：启动后含该端口，handle.stop() 后立即移除。"""
+        self._track(launcher.stop_all)
+        release = threading.Event()
+
+        def fake_popen(cmd, cwd=None, **kw):
+            proc = mock.Mock()
+            proc.pid = 4646
+            proc.poll.return_value = None
+            proc.wait.side_effect = lambda: release.wait(5)
+            return proc
+
+        tmp_root = Path(tempfile.mkdtemp(prefix="np_profiles_"))
+        self._track(lambda: shutil.rmtree(tmp_root, ignore_errors=True))
+        with mock.patch.object(launcher, "PROFILE_ROOT", tmp_root), \
+                mock.patch.object(launcher.subprocess, "Popen", fake_popen):
+            handle = launcher.launch_proxied(
+                "127.0.0.1", str(self.NOTEPAD), [], verify=False)
+        try:
+            self.assertEqual(launcher.relay_map().get(handle.port),
+                             (str(self.NOTEPAD).lower(), "127.0.0.1"))
+        finally:
+            handle.stop()
+            release.set()
+        self.assertNotIn(handle.port, launcher.relay_map())
+
+    def test_relay_start_oserror_becomes_egress_unavailable(self):
+        """本地端口起不来（OSError）→ 转 EgressUnavailable 交给 UI 提示。"""
+        fake_relay = mock.Mock()
+        fake_relay.start.side_effect = OSError(10048, "address in use")
+        with mock.patch.object(launcher, "SocksRelay",
+                               return_value=fake_relay), \
+                mock.patch.object(launcher.subprocess, "Popen") as fake_popen:
+            with self.assertRaises(relay_mod.EgressUnavailable) as ctx:
+                launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD), [])
+            fake_popen.assert_not_called()
+        self.assertIn("127.0.0.1", str(ctx.exception))
+        fake_relay.stop.assert_called()
+
+    def test_duplicate_proxy_launch_rejected(self):
+        """同一 exe 已有存活代理实例 → 第二次启动被拒绝（relay 登记表）。"""
+        self._track(launcher.stop_all)
+        alive = mock.Mock()
+        alive.pid = 5555
+        alive.poll.return_value = None     # 存活
+        alive.wait.return_value = 0
+        alive.mode = "proxy"
+        alive.exe_path = str(self.NOTEPAD).lower()
+        alive.stop = mock.Mock()
+        launcher.register_handle(alive)
+
+        with mock.patch.object(launcher, "find_active", return_value=alive), \
+                mock.patch.object(launcher.subprocess, "Popen") as fake_popen:
+            with self.assertRaises(launcher.LauncherError) as ctx:
+                launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD),
+                                        [], verify=False)
+            fake_popen.assert_not_called()
+        self.assertIn("已有受管的代理实例", str(ctx.exception))
+
+    def test_launch_rejects_when_verify_fails(self):
+        """自检不通过 → 停 relay、杀进程树、抛 LauncherError（不静默放行）。"""
+        proc = mock.Mock()
+        proc.pid = 8888
+        proc.poll.return_value = None
+        with mock.patch.object(launcher.subprocess, "Popen",
+                               return_value=proc), \
+                mock.patch.object(launcher, "_verify_launch",
+                                  return_value=(False, "参数未生效")), \
+                mock.patch.object(launcher, "kill_tree") as fake_kill, \
+                mock.patch.object(launcher, "register_handle") as fake_reg:
+            with self.assertRaises(launcher.LauncherError) as ctx:
+                launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD), [],
+                                        verify=True)
+            fake_kill.assert_called_once_with(8888)
+            fake_reg.assert_not_called()
+        self.assertIn("参数未生效", str(ctx.exception))
+        self.assertEqual(launcher.relay_map().get(proc.port or -1), None,
+                         "自检失败不得在 relay_map 里留登记")
+
+    def test_verify_launch_detects_stub_exit(self):
+        """自检：Popen 进程提前退出（单实例 stub）→ 判定失败。"""
+        proc = mock.Mock()
+        proc.pid = 6666
+        proc.poll.return_value = 0
+        handle = launcher.LaunchHandle(mode="proxy", proc=proc,
+                                       relay=mock.Mock(), port=17999)
+        ok, reason = launcher._verify_launch(handle, timeout=0.5)
+        self.assertFalse(ok)
+        self.assertIn("提前退出", reason)
+
+    def test_verify_launch_ok_when_tree_has_proxy(self):
+        """自检：进程树里存在带本 relay 端口的 proxy 参数 → 通过。"""
+        proc = mock.Mock()
+        proc.pid = 7777
+        proc.poll.return_value = None
+        handle = launcher.LaunchHandle(mode="proxy", proc=proc,
+                                       relay=mock.Mock(), port=17999)
+
+        fake_root = mock.Mock()
+        fake_root.cmdline.return_value = [
+            "msedge.exe", "--proxy-server=socks5://127.0.0.1:17999"]
+        fake_root.children.return_value = []
+        with mock.patch.object(launcher.psutil, "Process",
+                               return_value=fake_root):
+            ok, reason = launcher._verify_launch(handle, timeout=0.5)
+        self.assertTrue(ok, reason)
+
+    def test_kill_tree_returns_zero_when_process_missing(self):
+        """kill_tree：psutil 拿不到进程 → 返回 0，且不调用任何外部命令。"""
+        with mock.patch.object(launcher.psutil, "Process",
+                               side_effect=launcher.psutil.NoSuchProcess(1)), \
+                mock.patch.object(launcher.subprocess, "run") as fake_run:
+            self.assertEqual(launcher.kill_tree(1234), 0)
+        fake_run.assert_not_called()
+
+    def test_relay_start_port_conflict_raises_egress(self):
+        """监听端口被占用 → relay.start 抛 EgressUnavailable。"""
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        port = blocker.getsockname()[1]
+        blocker.listen(1)
+        try:
+            relay = SocksRelay("127.0.0.1", port=port)
+            with self.assertRaises(relay_mod.EgressUnavailable):
+                relay.start()
+        finally:
+            blocker.close()
 
     def test_user_proxy_server_falls_back_to_inject(self):
         """用户已给 --proxy-server → 不覆盖，回退注入通道并给出原因。"""
@@ -273,6 +455,44 @@ class LaunchProxiedTest(unittest.TestCase):
         mode, reason = launcher.explain_route_mode(self.NOTEPAD)
         self.assertEqual(mode, "inject", reason)
         self.assertEqual(launcher.detect_route_mode(self.NOTEPAD), "inject")
+
+
+class KillTreeRealProcessTest(unittest.TestCase):
+    """kill_tree：真实父子进程树必须一起被结束。"""
+
+    def test_kill_tree_terminates_parent_and_child(self):
+        import psutil
+        parent = subprocess.Popen([
+            PY_EXE, "-c",
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(120)']); "
+            "time.sleep(120)",
+        ])
+        try:
+            deadline = time.time() + 15
+            child_pid = 0
+            while time.time() < deadline and not child_pid:
+                try:
+                    kids = psutil.Process(parent.pid).children(recursive=True)
+                except psutil.Error:
+                    kids = []
+                if kids:
+                    child_pid = kids[0].pid
+                else:
+                    time.sleep(0.1)
+            self.assertTrue(child_pid, "15 秒内未观察到子进程，无法验证进程树")
+
+            count = launcher.kill_tree(parent.pid, timeout=5.0)
+            self.assertGreaterEqual(count, 2, "父+子都应被处理")
+            self.assertIsNotNone(parent.wait(timeout=10), "父进程应被结束")
+            deadline = time.time() + 5
+            while time.time() < deadline and psutil.pid_exists(child_pid):
+                time.sleep(0.1)
+            self.assertFalse(psutil.pid_exists(child_pid), "子进程应被结束")
+        finally:
+            if parent.poll() is None:
+                parent.kill()
 
 
 class StorageRouteCompatTest(unittest.TestCase):

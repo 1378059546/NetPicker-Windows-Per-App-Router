@@ -119,14 +119,26 @@ class SocksRelay:
             return dict(self._stats)
 
     def start(self) -> int:
-        """启动事件循环线程，返回实际监听端口。已启动时返回现有端口。"""
+        """启动事件循环线程，返回实际监听端口。已启动时返回现有端口。
+
+        监听端口起不来（占用/权限）抛 EgressUnavailable，由启动器统一提示。
+        """
         if self._listener is not None:
             return self._listener.getsockname()[1]
         self._stop_event.clear()
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((self.host, self.requested_port))
-        listener.listen(128)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((self.host, self.requested_port))
+            listener.listen(128)
+        except OSError as exc:
+            try:
+                listener.close()
+            except OSError:
+                pass
+            raise EgressUnavailable(
+                f"本地代理端口 {self.host}:{self.requested_port} 启动失败：{exc}"
+            ) from exc
         listener.setblocking(False)
         self._listener = listener
         self._sel = selectors.DefaultSelector()

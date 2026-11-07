@@ -679,6 +679,13 @@ class _FakeCard:
         self.toasts: list = []
         self.reloads = 0
         self.apps: list = []
+        self.running: set = set()
+
+    def set_running(self, idx: int, running: bool) -> None:
+        if running:
+            self.running.add(idx)
+        else:
+            self.running.discard(idx)
 
     def toast(self, text: str, ok: bool = True) -> None:
         self.toasts.append((text, ok))
@@ -1165,3 +1172,46 @@ class FamilyUiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class _VerifyHost:
+    """_verify_launch 的宿主替身：只需要窗口存活判断与句柄列表。"""
+
+    def __init__(self, handles: list) -> None:
+        self._launch_handles = list(handles)
+
+    def winfo_exists(self) -> int:
+        return 1
+
+
+class LaunchVerifyTest(unittest.TestCase):
+    """app._verify_launch：代理进程秒退时必须报错，不得谎报启动成功。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import app
+        cls.app_mod = app
+        cls.adapter = adapters.Adapter(id="{G-VERIFY}", name="校验网卡",
+                                       description="", ip="10.1.1.9",
+                                       status="Up", kind="wired")
+
+    def test_dead_proxy_process_reports_failure(self) -> None:
+        handle = mock.Mock()
+        handle.alive.return_value = False
+        handle.mode = "proxy"
+        handle.stop = mock.Mock()
+        host = _VerifyHost([handle])
+        card = _FakeCard()
+        entry = {"name": "Edge", "exe_path": str(PY_EXE), "args": []}
+
+        self.app_mod.NetPickerApp._verify_launch(
+            host, handle, card, 0, self.adapter, entry)
+
+        self.assertNotIn(0, card.running, "秒退的进程不得标记为运行中")
+        self.assertTrue(card.toasts, "必须给出失败提示")
+        msg, ok = card.toasts[-1]
+        self.assertFalse(ok)
+        self.assertIn("代理参数未生效", msg)
+        self.assertIn("请关闭该应用后重试", msg)
+        handle.stop.assert_called_once()
+        self.assertNotIn(handle, host._launch_handles, "失败句柄应从持有列表移除")

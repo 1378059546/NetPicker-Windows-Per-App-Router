@@ -16,6 +16,7 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 import chrome
 import discovery
 import family_sentinel
+import launcher
 import storage
 import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
@@ -693,6 +694,16 @@ class AdapterCard(tk.Canvas):
 
         menu.add_command(label="打开文件位置",
                          command=lambda: self._reveal(idx))
+        menu.add_separator()
+        finder = getattr(self.host, "handle_for", None)
+        try:
+            handle = finder(self.adapter, idx) if finder else None
+        except Exception:
+            handle = None
+        menu.add_command(
+            label="⏹  结束进程树",
+            state="normal" if handle is not None else "disabled",
+            command=lambda: self.host.on_kill_tree(self.adapter, idx))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1457,16 +1468,19 @@ class NetPickerApp(TkinterDnD.Tk):
                 if mode == "proxy":
                     handle = launch_proxied(
                         ip, app["exe_path"], app.get("args", []),
-                        workdir=app.get("workdir") or None)
+                        workdir=app.get("workdir") or None,
+                        iface_id=adapter.id)
                 else:
                     proc = launch_bound(
                         ip, app["exe_path"], app.get("args", []),
                         workdir=app.get("workdir") or None)
-                    handle = LaunchHandle(mode="inject", proc=proc)
+                    handle = LaunchHandle(mode="inject", proc=proc,
+                                          app_exe=str(app["exe_path"]),
+                                          source_ip=ip)
             except EgressUnavailable as exc:
                 err = str(exc)
                 self._ui(lambda: card.toast(
-                    f"{err}——若放任启动，流量会静默走默认线路", ok=False))
+                    f"{err}——已取消启动，避免流量走默认线路", ok=False))
                 return
             except LauncherError as exc:
                 msg = str(exc)
@@ -1476,53 +1490,155 @@ class NetPickerApp(TkinterDnD.Tk):
                 return
 
             self._launch_handles.append(handle)
-
-            def started():
-                card.set_running(idx, True)
-                channel = "本地代理" if handle.mode == "proxy" else "注入"
-                text = f"已通过 {channel} 启动（出口 {adapter.name}）"
-                if handle.note:
-                    text += f"——{handle.note}"
-                # 有族的主程序：追加覆盖摘要（按主程序通道语义）
-                fid = storage.family_for_app(app)
-                fam = storage.load_families(self.config_data).get(fid) \
-                    if fid else None
-                if fam is not None:
-                    text += "\n" + family_toast_suffix(
-                        handle.mode, len(fam.get("members") or []),
-                        adapter.name)
-                card.toast(text)
-                # 族运行期哨兵：盯未受保护的成员联网
-                if fam is not None:
-                    self._start_family_sentinel(fam, handle.pid,
-                                                app["exe_path"], handle.mode,
-                                                adapter)
-                threading.Thread(target=_poll, daemon=True).start()
-
-            def _poll():
-                while handle.proc.poll() is None:
-                    time.sleep(2)
-                # 进程退出（watchdog 已 relay.stop()），从持有列表移除
-                try:
-                    self._launch_handles.remove(handle)
-                except ValueError:
-                    pass
-                self._ui(lambda: card.set_running(idx, False))
-
-            self._ui(started)
+            self._ui(lambda: self._after_launch(handle, card, idx,
+                                                adapter, app))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    # ---- 启动后自检 ----------------------------------------------------
+
+    def _after_launch(self, handle, card, idx: int, adapter: Adapter,
+                      app: dict) -> None:
+        """注入通道立即报成功；代理通道等自检通过再报，避免谎报。"""
+        if not self.winfo_exists():
+            return
+        if handle.mode != "proxy":
+            self._announce_launch(handle, card, idx, adapter, app)
+        self.after(1500, lambda: self._verify_launch(handle, card, idx,
+                                                     adapter, app))
+
+    def _verify_launch(self, handle, card, idx: int, adapter: Adapter,
+                       app: dict) -> None:
+        """1.5 秒后确认进程仍在：代理参数最常死在「被已有实例接管」。"""
+        if not self.winfo_exists() or handle not in self._launch_handles:
+            return
+        if not handle.alive():
+            try:
+                handle.stop()
+            except Exception:
+                pass
+            try:
+                self._launch_handles.remove(handle)
+            except ValueError:
+                pass
+            card.set_running(idx, False)
+            if handle.mode == "proxy":
+                card.toast("进程已立即退出，代理参数未生效（可能被已在运行的"
+                           "实例接管）；请关闭该应用后重试", ok=False)
+            else:
+                card.toast("进程已立即退出，未能确认启动成功；请重试",
+                           ok=False)
+            return
+        if handle.mode == "proxy":
+            self._announce_launch(handle, card, idx, adapter, app)
+
+    def _announce_launch(self, handle, card, idx: int, adapter: Adapter,
+                         app: dict) -> None:
+        """启动成功：绿点、通道 toast、族摘要、哨兵、退出轮询。"""
+        card.set_running(idx, True)
+        channel = "本地代理" if handle.mode == "proxy" else "注入"
+        text = f"已通过 {channel} 启动（出口 {adapter.name}）"
+        if handle.note:
+            text += f"——{handle.note}"
+        # 有族的主程序：追加覆盖摘要（按主程序通道语义）
+        fid = storage.family_for_app(app)
+        fam = storage.load_families(self.config_data).get(fid) if fid else None
+        if fam is not None:
+            text += "\n" + family_toast_suffix(
+                handle.mode, len(fam.get("members") or []), adapter.name)
+        if handle.profile_created and handle.profile_dir is not None:
+            text += ("\n已使用独立配置目录，首次启动需在该应用里登录一次"
+                     f"（路径：{handle.profile_dir}）")
+        card.toast(text)
+        # 族运行期哨兵：盯未受保护的成员联网
+        if fam is not None:
+            self._start_family_sentinel(fam, handle.pid,
+                                        app["exe_path"], handle.mode, adapter)
+        threading.Thread(target=self._poll_handle,
+                         args=(handle, card, idx), daemon=True).start()
+
+    def _poll_handle(self, handle, card, idx: int) -> None:
+        while handle.alive():
+            time.sleep(2)
+        # 进程退出（watchdog 已 relay.stop()），从持有列表移除
+        try:
+            self._launch_handles.remove(handle)
+        except ValueError:
+            pass
+        self._ui(lambda: card.set_running(idx, False))
 
     # ---- 退出 ----
 
     def _on_close(self) -> None:
+        live_proxy = [h for h in list(self._launch_handles)
+                      if h.mode == "proxy" and h.alive()]
+        if live_proxy and not messagebox.askyesno(
+                "确认退出",
+                "关闭 NetPicker 会断开本地代理，正在通过代理上网的应用将无法"
+                "联网。\n仍要退出吗？", parent=self):
+            return
         self._stop_monitor()
         self._stop_family_sentinel()
-        for handle in self._launch_handles:   # 停掉所有本地代理，不留监听端口
+        for handle in list(self._launch_handles):  # 停所有本地代理，不留端口
             try:
                 handle.stop()
             except Exception:
                 pass
         self._launch_handles.clear()
+        launcher.stop_all()   # 兜底：登记表里可能还有未入列表的句柄
         storage.save_config(self.config_data)
         self.destroy()
+
+    # ---- 结束进程树 ----------------------------------------------------
+
+    def handle_for(self, adapter: Adapter, idx: int):
+        """该卡片位置当前受管的启动句柄；没有则 None（菜单据此置灰）。
+
+        代理实例登记在 launcher 的全局表里；注入实例只在本窗口的
+        _launch_handles 中，按 exe 路径兜底匹配。
+        """
+        apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+        if not 0 <= idx < len(apps):
+            return None
+        exe = (apps[idx].get("exe_path") or "").lower()
+        handle = launcher.find_active(exe)
+        if handle is not None:
+            return handle
+        for item in list(self._launch_handles):
+            try:
+                if (item.app_exe or "").lower() == exe and item.alive():
+                    return item
+            except Exception:
+                continue
+        return None
+
+    def on_kill_tree(self, adapter: Adapter, idx: int) -> None:
+        """右键菜单：按进程树结束该应用的受管实例（含自拉起子进程）。"""
+        card = self.cards.get(adapter.id)
+        apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+        if card is None or not 0 <= idx < len(apps):
+            return
+        app = apps[idx]
+        handle = self.handle_for(adapter, idx)
+
+        def worker():
+            count = 0
+            if handle is not None:
+                count = handle.terminate_tree()
+                handle.stop()
+                try:
+                    self._launch_handles.remove(handle)
+                except ValueError:
+                    pass
+                try:
+                    launcher.unregister_handle(handle)
+                except Exception:
+                    pass
+            self._ui(lambda: card.set_running(idx, False))
+            if count:
+                msg = f"已结束 {app.get('name', '')} 的进程树（{count} 个进程）"
+            else:
+                msg = f"{app.get('name', '')} 当前没有受管进程"
+            self._ui(lambda: card.toast(msg, ok=bool(count)))
+
+        threading.Thread(target=worker, daemon=True).start()
