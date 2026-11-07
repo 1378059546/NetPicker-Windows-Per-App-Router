@@ -99,6 +99,39 @@ def set_apps(config: dict, adapter_id: str, adapter_name: str, apps: list) -> No
         names[adapter_id] = adapter_name
 
 
+# ---- 启动入口路径迁移 ------------------------------------------------
+
+def normalize_config_paths(config: dict) -> int:
+    """把所有绑定条目的 exe_path 还原成启动存根，返回改动条数。
+
+    老配置里可能存着 …\\Application\\<版本号>\\msedge.exe（用户从任务管理器
+    「打开文件所在位置」拿到的路径）：这类路径会被判成注入通道，实际流量
+    不走绑定网卡。这里统一换成启动存根，只改 exe_path，name 保持原样。
+
+    幂等：对已迁移的配置再调一次返回 0；纯 dict 操作，不读写文件。
+    """
+    if not isinstance(config, dict):
+        return 0
+    # 延迟导入：storage 是底层模块，launcher 会拉起 psutil/subprocess
+    from launcher import normalize_exe_path
+
+    changed = 0
+    for key, apps in config.items():
+        if key.startswith("__") or not isinstance(apps, list):
+            continue
+        for app in apps:
+            if not isinstance(app, dict):
+                continue
+            raw = app.get("exe_path")
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            fixed = normalize_exe_path(raw)
+            if fixed and fixed != raw:
+                app["exe_path"] = fixed
+                changed += 1
+    return changed
+
+
 # ---- 应用族（__families） ----------------------------------------------
 # 全部纯函数：只操作传入的 config dict，不做文件 IO。
 

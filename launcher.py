@@ -44,11 +44,25 @@ FORCEBIND64 = ASSETS_DIR / "ForceBindIP64.exe"
 # 代理通道强制独立浏览器配置目录，绕开 Chromium 单实例转发（见 PROFILE_ROOT）。
 # Chromium 系特征文件。chrome_elf.dll / chrome_100_percent.pak 是
 # Chromium 专属，在 exe 同目录即可采信；icudtl.dat 太通用（Windows
-# System32 也自带），仅在版本号命名的子目录（Chromium 安装布局）中采信。
+# System32 也自带），仅在版本号命名的目录（Chromium 安装布局）中采信。
+#
+# Edge 会给 Chromium 的同名文件加自家前缀，实测（157.0.4341.42 目录）：
+#   缺 chrome_elf.dll / chrome_100_percent.pak，只有 msedge_elf.dll /
+#   msedge_100_percent.pak。所以「版本号目录」这一组必须两种前缀都认，
+#   否则 Edge 的版本目录永远判不出 Chromium。exe 同目录（非版本号）这一
+#   组保守起见维持原样，不动普通程序的判定结果。
 CHROMIUM_EXE_DIR_MARKERS = ("chrome_elf.dll", "chrome_100_percent.pak")
-CHROMIUM_SUBDIR_MARKERS = ("chrome_elf.dll", "icudtl.dat",
-                           "chrome_100_percent.pak")
+CHROMIUM_ELF_MARKERS = ("chrome_elf.dll", "msedge_elf.dll")
+CHROMIUM_SUBDIR_MARKERS = ("chrome_elf.dll", "msedge_elf.dll",
+                           "chrome_100_percent.pak", "msedge_100_percent.pak",
+                           "icudtl.dat")
 _VERSION_DIR_RE = re.compile(r"^\d+(\.\d+)+$")
+
+# 会把自己藏在 <安装根>\Application\<版本号>\ 里、且安装根留了同名启动
+# 存根的 Chromium 系浏览器。只有这些名字才做「向上找存根」的兜底。
+CHROMIUM_EXE_NAMES = ("msedge.exe", "chrome.exe", "brave.exe",
+                      "vivaldi.exe", "opera.exe")
+_MAX_PARENT_HOPS = 3
 
 
 class LauncherError(Exception):
@@ -276,44 +290,128 @@ def launch_bound(ip: str, exe_path: str, args: list,
         )
 
 
+# ---- 路径规范化：还原启动存根 ------------------------------------------
+
+def normalize_exe_path(path: str) -> str:
+    """把 …\\Application\\<版本号>\\msedge.exe 这类路径还原成 Application 下的启动存根。
+
+    用户常从任务管理器「打开文件所在位置」或更新后的残留快捷方式拿到
+    **版本号子目录**里的 exe（实测：Edge 的 157.0.4341.42\\msedge.exe）。
+    版本目录里的 exe 也能启动，但外层存根才是公认的启动入口（带单实例
+    转发、更新重定向）。带上它，后面判通道/建配置目录才有稳定的键。
+
+    规则（按序，命中即返回）：
+    1. 父目录名是版本号，且祖父目录存在同名文件 → 返回祖父目录的那个文件；
+    2. exe 文件名在 Chromium 名单里 → 向上最多 _MAX_PARENT_HOPS 层，找
+       含同名存根且含 Chromium elf 特征文件的目录 → 返回该存根；
+    3. 都不满足 → 原样返回。
+
+    纯路径判断：文件不存在、路径非法一律原样返回，绝不抛异常。
+    """
+    try:
+        text = str(path if path is not None else "")
+        if not text.strip():
+            return text
+        target = Path(text)
+        parent = target.parent
+        if _VERSION_DIR_RE.match(parent.name):
+            stub = parent.parent / target.name
+            if stub.is_file():
+                return str(stub)
+        if target.name.lower() in CHROMIUM_EXE_NAMES:
+            node = parent
+            for _ in range(_MAX_PARENT_HOPS):
+                upper = node.parent
+                if upper == node:        # 已到盘符根，再往上没有意义
+                    break
+                node = upper
+                if _is_stub_with_elf(node, target.name):
+                    return str(node / target.name)
+    except (OSError, ValueError):
+        pass
+    return str(path if path is not None else "")
+
+
+def _is_stub_with_elf(directory: Path, exe_name: str) -> bool:
+    """directory 下是否有 exe_name 存根，且带 Chromium elf 特征文件。"""
+    try:
+        if not (directory / exe_name).is_file():
+            return False
+        return any((directory / marker).is_file()
+                   for marker in CHROMIUM_ELF_MARKERS)
+    except OSError:
+        return False
+
+
 # ---- 双通道：Chromium 判定与代理启动 ------------------------------------
+
+def _chromium_evidence(target: Path) -> str | None:
+    """返回"这是 Chromium 系"的依据（用户可读）；查不到返回 None。
+
+    按 Chromium 的安装布局分三种情况看：
+    1. exe 同目录的 Chromium 专属文件（chrome_elf.dll 等）——最可信；
+    2. 父目录名就是版本号（用户从版本目录拖进来的 exe）：该目录本身即
+       Chromium 程序目录，先看它自己的特征文件（Edge 在这里只有
+       msedge_elf.dll / icudtl.dat），再看上一层目录的 elf 文件；
+    3. 父目录不是版本号（Application\\msedge.exe 这种存根）：扫父目录下
+       版本号命名的子目录。
+    """
+    parent = target.parent
+    try:
+        if not parent.is_dir():
+            return None
+        for marker in CHROMIUM_EXE_DIR_MARKERS:
+            if (parent / marker).is_file():
+                return f"检测到 Chromium 特征文件 {marker}"
+        if _VERSION_DIR_RE.match(parent.name):
+            for marker in CHROMIUM_SUBDIR_MARKERS:
+                if (parent / marker).is_file():
+                    return f"版本目录 {parent.name}/{marker}"
+            upper = parent.parent
+            for marker in CHROMIUM_ELF_MARKERS:
+                if (upper / marker).is_file():
+                    return f"版本目录上一级 {marker}"
+            return None
+        for sub in sorted(parent.iterdir()):
+            if not sub.is_dir() or not _VERSION_DIR_RE.match(sub.name):
+                continue
+            for marker in CHROMIUM_SUBDIR_MARKERS:
+                if (sub / marker).is_file():
+                    return f"检测到 Chromium 特征文件 {sub.name}/{marker}"
+    except OSError:
+        return None
+    return None
+
+
+def _looks_chromium_by_version(company: str, product: str) -> bool:
+    """版本信息兜底：Microsoft/Google 出品且产品名含 Edge/Chrome/Chromium。
+
+    拿不到 CompanyName 时退回只看 ProductName（旧行为：两者拼一起看），
+    避免把只有产品名的 Chromium 副本误判成注入通道。
+    """
+    vendor = (company or "").lower()
+    name = (product or "").lower()
+    if not name:
+        return False
+    if "microsoft" in vendor or "google" in vendor:
+        return "edge" in name or "chrome" in name or "chromium" in name
+    return not vendor and "chromium" in name
+
 
 def explain_route_mode(exe_path) -> tuple:
     """判定目标程序走哪条通道，返回 (mode, reason)。
 
     - "proxy"：Chromium 系（多进程 NetworkService，注入不可行）→ 本地
       SOCKS5 代理通道。判定优先级：目录特征文件（chrome_elf.dll /
-      icudtl.dat / chrome_100_percent.pak）> 版本信息。
+      icudtl.dat / chrome_100_percent.pak 及其 Edge 前缀版本）> 版本信息。
     - "inject"：其余程序 → ForceBindIP 注入通道。
     """
     target = Path(exe_path)
-    parent = target.parent
-    reason = None
-    try:
-        if parent.is_dir():
-            for marker in CHROMIUM_EXE_DIR_MARKERS:
-                if (parent / marker).is_file():
-                    reason = f"检测到 Chromium 特征文件 {marker}"
-                    break
-            if reason is None:
-                for sub in parent.iterdir():
-                    if not sub.is_dir() or not _VERSION_DIR_RE.match(sub.name):
-                        continue
-                    for marker in CHROMIUM_SUBDIR_MARKERS:
-                        if (sub / marker).is_file():
-                            reason = (f"检测到 Chromium 特征文件 "
-                                      f"{sub.name}/{marker}")
-                            break
-                    if reason:
-                        break
-    except OSError:
-        pass
+    reason = _chromium_evidence(target)
     if reason:
         return ("proxy", reason + "，多进程应用改用本地代理通道")
     company, product = _version_fields(target)
-    lowered = f"{company}\n{product}".lower()
-    if (("microsoft" in lowered or "google" in lowered)
-            and ("chrome" in lowered or "edge" in lowered)):
+    if _looks_chromium_by_version(company, product):
         return ("proxy", f"版本信息（{company} / {product}）表明是 "
                 f"Chromium 系浏览器，改用本地代理通道")
     return ("inject", "未检测到 Chromium 特征，使用 ForceBindIP 注入通道")

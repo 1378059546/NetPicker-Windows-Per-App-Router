@@ -31,6 +31,38 @@ from relay import SocksRelay, is_local_ipv4  # noqa: E402
 
 PY_EXE = r"C:\Python312\python.exe"
 
+# ---- 真机路径（Edge / notepad）：路径规范化与通道判定用 ----------------
+EDGE_APP_DIR = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application")
+EDGE_STUB_EXE = EDGE_APP_DIR / "msedge.exe"
+# 缺陷报告里那台机器上的版本目录（用户从任务管理器「打开文件所在位置」
+# 拿到的就是这里的 exe）
+EDGE_REPORTED_EXE = EDGE_APP_DIR / "157.0.4341.42" / "msedge.exe"
+NOTEPAD_EXE = Path(r"C:\Windows\System32\notepad.exe")
+
+
+def edge_version_exe() -> Path | None:
+    """真机上任一版本号目录里的 msedge.exe；取不到返回 None。
+
+    版本号随 Edge 自动更新变化，不写死：报告路径不在了就退到最新版本号
+    目录，避免测试因浏览器升级而失效。
+    """
+    if EDGE_REPORTED_EXE.is_file():
+        return EDGE_REPORTED_EXE
+    if not EDGE_STUB_EXE.is_file():
+        return None
+    try:
+        for sub in sorted(EDGE_APP_DIR.iterdir(), reverse=True):
+            if not sub.is_dir():
+                continue
+            if not launcher._VERSION_DIR_RE.match(sub.name):
+                continue
+            exe = sub / "msedge.exe"
+            if exe.is_file():
+                return exe
+    except OSError:
+        return None
+    return None
+
 
 def _free_port() -> int:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -677,6 +709,118 @@ class StorageRouteCompatTest(unittest.TestCase):
         self.assertEqual(storage.get_route(app), "proxy")
         self.assertEqual(storage.get_route({"name": "y"}), "auto")
         self.assertEqual(storage.get_route({"route": "bogus"}), "auto")
+
+
+class NormalizeExePathTest(unittest.TestCase):
+    """normalize_exe_path：版本目录路径还原成启动存根（纯路径判断）。"""
+
+    def test_edge_version_dir_restores_launch_stub(self):
+        """真机路径 …\\Application\\157.0.4341.42\\msedge.exe → Application 存根。"""
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        got = launcher.normalize_exe_path(str(exe))
+        self.assertEqual(got, str(EDGE_STUB_EXE),
+                         f"版本目录路径应还原成启动存根，实得 {got}")
+        self.assertTrue(Path(got).is_file(), f"还原出的存根必须真实存在：{got}")
+
+    def test_ordinary_exe_kept_as_is(self):
+        """不含版本目录的普通路径必须原样返回（notepad.exe）。"""
+        raw = str(NOTEPAD_EXE)
+        self.assertEqual(launcher.normalize_exe_path(raw), raw)
+        # 存根路径本身也不该被继续上溯
+        stub = str(EDGE_STUB_EXE)
+        self.assertEqual(launcher.normalize_exe_path(stub), stub)
+
+    def test_missing_path_returns_input_without_raising(self):
+        """文件不存在/路径非法一律原样返回，绝不抛异常。"""
+        for raw in (r"C:\no such dir\9.9.9\a.exe", r"D:\tmp\1.2\ghost.exe",
+                    "", "   ", "???", r"C:\\", "relative/x.exe"):
+            got = launcher.normalize_exe_path(raw)
+            self.assertIsInstance(got, str)
+            self.assertEqual(got, raw)
+
+    def test_version_dir_layout_built_from_scratch(self):
+        """临时目录搭一份 Application\\<版本号>\\msedge.exe 布局。"""
+        tmp = Path(tempfile.mkdtemp(prefix="netpicker_norm_"))
+        try:
+            app_dir = tmp / "Application"
+            (app_dir / "3.4.5").mkdir(parents=True)
+            stub = app_dir / "msedge.exe"
+            stub.write_bytes(b"MZ")
+            inner = app_dir / "3.4.5" / "msedge.exe"
+            inner.write_bytes(b"MZ")
+            self.assertEqual(launcher.normalize_exe_path(str(inner)), str(stub))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class EdgeVersionDirRouteModeTest(unittest.TestCase):
+    """通道判定：版本目录里的 Edge 也必须判成 proxy，普通程序不受影响。"""
+
+    def test_edge_version_dir_is_proxy(self):
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        mode = launcher.detect_route_mode(str(exe))
+        self.assertEqual(mode, "proxy",
+                         launcher.explain_route_mode(str(exe))[1])
+
+    def test_notepad_still_inject(self):
+        self.assertEqual(launcher.detect_route_mode(str(NOTEPAD_EXE)),
+                         "inject")
+        mode, reason = launcher.explain_route_mode(str(NOTEPAD_EXE))
+        self.assertEqual(mode, "inject", reason)
+
+
+class ConfigPathMigrationTest(unittest.TestCase):
+    """storage.normalize_config_paths：老配置的版本目录路径一次性迁移。"""
+
+    @staticmethod
+    def _config(exe_path: str, name: str = "msedge") -> dict:
+        return {
+            "{GUID-A}": [{"name": name, "exe_path": exe_path, "args": [],
+                          "workdir": ""}],
+            "{GUID-B}": [{"name": "notepad", "exe_path": str(NOTEPAD_EXE),
+                          "args": []}],
+            storage.NAMES_KEY: {"{GUID-A}": "以太网 2",
+                                "{GUID-B}": "以太网 2"},
+        }
+
+    def test_migrates_version_dir_keeps_name_and_is_idempotent(self):
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        cfg = self._config(str(exe))
+        changed = storage.normalize_config_paths(cfg)
+        self.assertEqual(changed, 1, "只应改动那一条版本目录路径")
+        self.assertEqual(cfg["{GUID-A}"][0]["exe_path"], str(EDGE_STUB_EXE))
+        self.assertEqual(cfg["{GUID-A}"][0]["name"], "msedge",
+                         "显示名不得被改名")
+        self.assertEqual(cfg["{GUID-B}"][0]["exe_path"], str(NOTEPAD_EXE),
+                         "普通路径不应被改写")
+        self.assertEqual(cfg[storage.NAMES_KEY]["{GUID-A}"], "以太网 2",
+                         "保留键不应被动")
+        # 幂等：再跑一次没有任何改动，内容逐字相同
+        snapshot = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
+        self.assertEqual(storage.normalize_config_paths(cfg), 0)
+        self.assertEqual(json.dumps(cfg, ensure_ascii=False, sort_keys=True),
+                         snapshot)
+
+    def test_migration_without_change_returns_zero(self):
+        cfg = self._config(str(NOTEPAD_EXE))
+        self.assertEqual(storage.normalize_config_paths(cfg), 0)
+
+    def test_migration_tolerates_broken_entries(self):
+        """非 dict 条目、缺 exe_path、非字符串 exe_path 都不能崩。"""
+        cfg = {"{GUID-A}": [None, {"name": "x"}, {"exe_path": 42},
+                            {"exe_path": ""}],
+               storage.NAMES_KEY: {"{GUID-A}": "以太网"},
+               "__families": {"fam_1": {"main_exe": str(NOTEPAD_EXE)}}}
+        self.assertEqual(storage.normalize_config_paths(cfg), 0)
+        self.assertEqual(cfg["__families"]["fam_1"]["main_exe"],
+                         str(NOTEPAD_EXE))
+        self.assertEqual(storage.normalize_config_paths(None), 0)
 
 
 if __name__ == "__main__":

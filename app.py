@@ -23,7 +23,8 @@ from adapters import Adapter, current_ip_for, enumerate_adapters
 from icons import get_app_icon
 from launcher import (ASSETS_DIR, AlreadyRunning, LaunchHandle,
                       LauncherError, detect_route_mode, explain_route_mode,
-                      launch_bound, launch_proxied, resolve_shortcut)
+                      launch_bound, launch_proxied, normalize_exe_path,
+                      resolve_shortcut)
 from relay import EgressUnavailable
 
 APP_EXTS = (".exe", ".lnk")
@@ -832,6 +833,14 @@ class NetPickerApp(TkinterDnD.Tk):
             pass
 
         self.config_data = storage.load_config()
+        # 老配置里可能存着 …\Application\<版本号>\msedge.exe 这类版本目录
+        # 路径（从任务管理器「打开文件所在位置」拖进来的常见入口）：启动时
+        # 统一还原成启动存根，标记脏后随 _on_close 的保存落盘。
+        fixed_paths = storage.normalize_config_paths(self.config_data)
+        self._config_dirty = fixed_paths > 0
+        if fixed_paths:
+            print(f"[NetPicker] 已修正 {fixed_paths} 条应用的启动入口路径，"
+                  "退出时落盘")
         self.adapters: list = []
         self.cards: dict = {}
         self.current_view = "launcher"
@@ -1276,6 +1285,7 @@ class NetPickerApp(TkinterDnD.Tk):
         apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
         added = 0
         added_entries = []
+        located = []                    # 路径被还原成启动存根时的提示
         for raw in paths:
             path = Path(raw.strip('"'))
             ext = path.suffix.lower()
@@ -1294,6 +1304,12 @@ class NetPickerApp(TkinterDnD.Tk):
             else:
                 card.toast(f"仅支持 .exe 或 .lnk 文件：{path.name}", ok=False)
                 continue
+            # 版本目录（…\Application\<版本号>\msedge.exe）里的 exe 能启动，
+            # 但启动入口是外层 Application 下的存根，统一还原后再登记。
+            normalized = normalize_exe_path(exe_path)
+            if normalized and normalized != exe_path:
+                located.append(f"已自动定位到启动入口：{normalized}")
+                exe_path = normalized
             if any(a["exe_path"].lower() == exe_path.lower() for a in apps):
                 card.toast(f"已存在：{name}", ok=False)
                 continue
@@ -1308,6 +1324,8 @@ class NetPickerApp(TkinterDnD.Tk):
             card.reload(storage.get_apps(self.config_data, adapter.id,
                                          adapter.name))
             card.toast(f"已添加 {added} 个应用到 {adapter.name}")
+            for note in located:        # 后发覆盖先发，用户看到的是路径纠正
+                card.toast(note)
             # 后台发现应用族（PowerShell 扫描不卡 UI），完成后弹确认卡
             for entry in added_entries:
                 self._queue_family_discovery(adapter, entry)
@@ -1348,16 +1366,18 @@ class NetPickerApp(TkinterDnD.Tk):
                                      adapter.name))
 
         name = app.get("name", "")
+        raw_exe = str(app.get("exe_path") or "")
+        exe_path = normalize_exe_path(raw_exe) or raw_exe
         label = {"auto": "自动", "inject": "强制注入", "proxy": "强制代理"}.get(
             route, route)
         if route == "auto":
-            mode = detect_route_mode(app["exe_path"])
+            mode = detect_route_mode(exe_path)
             card.toast(f"已切换为自动：{name} 将按类型走"
                        f"{theme.ROUTE_LABEL[mode]}通道（{adapter.name}）")
             return
         msg = (f"已切换为{label}：{name} 将通过"
                f"{theme.ROUTE_LABEL[route]}走 {adapter.name}")
-        if route == "proxy" and detect_route_mode(app["exe_path"]) != "proxy":
+        if route == "proxy" and detect_route_mode(exe_path) != "proxy":
             msg += "；该应用可能不认代理参数，若无法上网请改回注入"
         card.toast(msg)
 
@@ -1479,22 +1499,26 @@ class NetPickerApp(TkinterDnD.Tk):
                     f"{adapter.name} 当前没有可用 IPv4，已拒绝启动——"
                     "若放任启动，流量会静默走默认线路", ok=False))
                 return
+            # 防御老配置：判通道前先把版本目录路径还原成启动存根，
+            # 否则 Chromium 会被误判成注入通道（流量真的不按网卡走）。
+            raw_exe = str(app.get("exe_path") or "")
+            exe_path = normalize_exe_path(raw_exe) or raw_exe
             route = storage.get_route(app)
             if route == "auto":
-                mode = detect_route_mode(app["exe_path"])
+                mode = detect_route_mode(exe_path)
             else:
                 mode = route
             try:
                 if mode == "proxy":
                     handle = launch_proxied(
-                        ip, app["exe_path"], app.get("args", []),
+                        ip, exe_path, app.get("args", []),
                         workdir=app.get("workdir") or None)
                 else:
                     proc = launch_bound(
-                        ip, app["exe_path"], app.get("args", []),
+                        ip, exe_path, app.get("args", []),
                         workdir=app.get("workdir") or None)
                     handle = LaunchHandle(mode="inject", proc=proc,
-                                          app_exe=str(app["exe_path"]),
+                                          app_exe=str(exe_path),
                                           source_ip=ip)
             except AlreadyRunning as exc:
                 msg = str(exc)
