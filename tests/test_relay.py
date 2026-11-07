@@ -9,6 +9,7 @@ storage route 字段向后兼容、stop 幂等与端口释放。
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -1164,6 +1165,62 @@ class ConfigPathMigrationTest(unittest.TestCase):
         self.assertEqual(storage.normalize_config_paths(cfg), 0,
                          "坏结构一律跳过，应用条目此时已迁移过")
 
+
+
+class RouteDetectionPerformanceTest(unittest.TestCase):
+    """结构性回退的护栏：普通 exe 判通道不得再退化到大目录扫描。
+
+    判定结果本身看不出闸门是否还在（8 条验收不变式在无闸门时也全绿），
+    所以这里钉两条：
+    - test_route_detection_on_ordinary_exe_is_fast：宽松耗时阈值（50ms），
+      抓「闸门 + os.scandir 一起被退回 sorted(iterdir())」这种整体回退
+      （实测退回后 49.9–56.6ms，正常 1.5–5.7ms）；
+    - test_non_chromium_exe_never_scans_parent_dir：确定性护栏，直接断言
+      非 Chromium 名字根本不触发 os.scandir —— 耗时阈值分不出「只删闸门」
+      （保留 scandir 时仅 5.0–8.8ms），这条可以。
+    """
+
+    def test_route_detection_on_ordinary_exe_is_fast(self):
+        target = Path(r"C:\Windows\System32\notepad.exe")
+        if not target.is_file():
+            self.skipTest("notepad.exe 不存在，跳过耗时护栏")
+        start = time.perf_counter()
+        launcher.detect_route_mode(str(target))
+        elapsed = (time.perf_counter() - start) * 1000
+        self.assertLess(elapsed, 50.0,
+                        f"普通 exe 判通道耗时 {elapsed:.1f}ms，"
+                        "疑似目录扫描闸门失效")
+
+    def test_non_chromium_exe_never_scans_parent_dir(self):
+        """notepad 不在浏览器名单 → 连 os.scandir 都不该调（闸门锁定）。"""
+        if not NOTEPAD_EXE.is_file():
+            self.skipTest("notepad.exe 不存在，跳过闸门护栏")
+        calls = []
+
+        def spy(path):
+            calls.append(str(path))
+            raise AssertionError(f"不该扫描 {path}")
+
+        with mock.patch.object(launcher.os, "scandir", side_effect=spy):
+            self.assertEqual(launcher.detect_route_mode(str(NOTEPAD_EXE)),
+                             "inject")
+        self.assertEqual(calls, [], f"普通 exe 不该扫父目录：{calls}")
+
+    def test_chromium_stub_still_scans_parent_dir(self):
+        """对照：Chromium 存根必须照旧去扫版本号子目录（闸门没挡过头）。"""
+        if not EDGE_STUB_EXE.is_file():
+            self.skipTest("本机没有 Edge 启动存根")
+        scanned = []
+        real_scandir = os.scandir
+
+        def spy(path):
+            scanned.append(str(path))
+            return real_scandir(path)
+
+        with mock.patch.object(launcher.os, "scandir", side_effect=spy):
+            self.assertEqual(launcher.explain_route_mode(EDGE_STUB_EXE)[0],
+                             "proxy")
+        self.assertTrue(scanned, "Chromium 存根应当扫父目录找版本号子目录")
 
 
 if __name__ == "__main__":

@@ -179,9 +179,12 @@ def normalize_config_paths(config: dict) -> int:
                 if dedupe_key in seen:
                     continue
                 seen.add(dedupe_key)
-                extra = dict(member)
-                extra["value"] = fixed
-                additions.append(extra)
+                clone = dict(member)
+                # enabled 有意沿用旧成员：追加成员对应同一个程序实体，
+                # 用户禁用某条匹配时两条应同进同退（family_sentinel.classify
+                # 目前不过滤 enabled，将来若过滤也保持这个语义）。
+                clone["value"] = fixed
+                additions.append(clone)
                 changed += 1
             members.extend(additions)
     return changed
