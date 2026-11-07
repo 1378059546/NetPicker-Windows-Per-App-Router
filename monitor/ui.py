@@ -482,8 +482,12 @@ class MonitorView(tk.Frame):
                                          tags=(tag, "row"))
 
         items["name"] = self.list_canvas.create_text(
-            42, y0 + 21, text=_clip(proc.name, 22), anchor="w",
-            font=theme.FONT_BTN_BIG, fill=theme.TEXT, tags=(tag, "row"))
+            42, y0 + 21,
+            text=_clip(proc.name, 14 if has_proxy_egress(proc) else 22),
+            anchor="w", font=theme.FONT_BTN_BIG, fill=theme.TEXT,
+            tags=(tag, "row"))
+        if has_proxy_egress(proc):
+            items["proxy"] = self._create_proxy_badge(tag, items["name"], y0)
 
         badge, badge_color = self._badge(proc, default_ifname)
         items["badge"] = self.list_canvas.create_text(
@@ -525,6 +529,29 @@ class MonitorView(tk.Frame):
         self.list_canvas.tag_bind(tag, "<Button-3>",
                                   lambda e, p=proc: self._show_row_menu(p, e))
 
+    def _create_proxy_badge(self, tag: str, anchor_item, y0: int):
+        """在应用名后画「⇢ 代理出口」小标记（代理通道归因行专用）。"""
+        box = self.list_canvas.bbox(anchor_item) or (42, y0 + 10, 120, y0 + 32)
+        return self.list_canvas.create_text(
+            box[2] + 6, y0 + 21, text="⇢ 代理出口", anchor="w",
+            font=theme.FONT_TINY, fill=theme.ROUTE_BADGE["proxy"][1],
+            tags=(tag, "row"))
+
+    def _sync_proxy_badge(self, tag: str, items: dict, proc: ProcTraffic,
+                          y0: int) -> None:
+        """原位更新代理标记：增删/挪位，不重建整行。"""
+        proxy = has_proxy_egress(proc)
+        item = items.get("proxy")
+        if proxy and item is None:
+            items["proxy"] = self._create_proxy_badge(tag, items["name"], y0)
+        elif not proxy and item is not None:
+            self.list_canvas.delete(item)
+            items.pop("proxy", None)
+        elif proxy and item is not None:
+            box = self.list_canvas.bbox(items["name"])
+            if box:
+                self.list_canvas.coords(item, box[2] + 6, y0 + 21)
+
     def _update_rows(self, snap: SampleSnapshot) -> None:
         for index, proc in enumerate(self._view_procs):
             tag = f"row{index}"
@@ -534,7 +561,9 @@ class MonitorView(tk.Frame):
             risk = proc.risk.value
             color = theme.RISK_COLOR.get(risk, theme.TEXT_DIM)
             self.list_canvas.itemconfigure(
-                items["name"], text=_clip(proc.name, 22))
+                items["name"], text=_clip(
+                    proc.name, 14 if has_proxy_egress(proc) else 22))
+            self._sync_proxy_badge(tag, items, proc, index * theme.MON_ROW_H)
             badge, badge_color = self._badge(proc, snap.default_ifname)
             self.list_canvas.itemconfigure(
                 items["badge"], text=_clip(badge, 14), fill=badge_color)
@@ -667,6 +696,11 @@ class MonitorView(tk.Frame):
 
     def on_hide(self) -> None:
         self.stop()
+
+
+def has_proxy_egress(proc: ProcTraffic) -> bool:
+    """该应用是否有连接经本地代理出口（采样合成的 via_proxy 连接）。"""
+    return any(getattr(conn, "via_proxy", False) for conn in proc.conns)
 
 
 def _first_non_default_iface(proc: ProcTraffic, default_ifname: str) -> str:

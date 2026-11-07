@@ -65,6 +65,7 @@ class ConnInfo:
     estats_ok: bool
     iface_name: str        # 本地 IP 所属网卡；空串 = 未知
     is_loopback: bool
+    via_proxy: bool = False  # True = 本地代理出口的合成连接（见 _attribute_relay）
 
     @property
     def has_bytes(self) -> bool:
@@ -220,8 +221,14 @@ def judge(bound: Adapter | None, conns: tuple, ip2iface: dict,
     `default_ifname` 是当前系统默认线路的网卡名：未绑定应用的判定需要它
     区分"确实只走默认线"与"有连接走了非默认线"；为空时退化为旧的
     UNBOUND_DEFAULT 结论（拿不到默认线路就无法区分）。
+
+    代理通道：`via_proxy=True` 的合成连接本地地址是回环（真实的
+    127.0.0.1:relay 端口），但它的出口网卡由中继的源 IP 决定，因此
+    不能按"仅本机环回"丢弃 —— 否则代理通道永远无法证明走对线，也
+    不会在走错线时报警。
     """
-    live = [c for c in conns if not _is_loopback(c.laddr_ip)]
+    live = [c for c in conns
+            if c.via_proxy or not _is_loopback(c.laddr_ip)]
     if not live:
         if conns:
             return RiskLevel.NOT_APPLICABLE_LOOPBACK, "仅本机环回连接"
@@ -287,10 +294,14 @@ class MonitorThread(threading.Thread):
     RECENT_TTL = 20.0   # 短连接应用保留秒数
     ROUTE_REFRESH_TICKS = 5  # 默认线路至少每 N 个 tick 强制刷新一次
 
-    def __init__(self, get_bindings, tick: float = TICK, get_adapters=None):
+    def __init__(self, get_bindings, tick: float = TICK, get_adapters=None,
+                 get_relay_map=None):
         super().__init__(daemon=True, name="NetPickerMonitor")
         self._get_bindings = get_bindings
         self._get_adapters = get_adapters  # 返回 Adapter 列表的回调（可空）
+        # 返回 {监听端口: (绑定应用 exe 小写, 出口源 IP)} 的回调（可空）。
+        # 为 None 时监控行为与引入代理通道前完全一致。
+        self._get_relay_map = get_relay_map
         self._tick = tick
         self._stop_evt = threading.Event()
         self._snapshot = None
@@ -529,10 +540,17 @@ class MonitorThread(threading.Thread):
         return meta
 
     def _sample_conns(self, raw: list, ip2iface: dict) -> tuple:
-        """连接归因 + ESTATS 字节差分，按进程聚合。"""
+        """连接归因 + ESTATS 字节差分，按进程聚合。
+
+        本地代理通道：监听端口命中 `get_relay_map()` 的连接属于中继进程，
+        不冒充"未绑定野进程"；其出口流量以 `via_proxy=True` 的合成连接
+        记到绑定应用名下（见 `_attribute_relay`）。
+        """
+        relay_map = self._relay_ports()
         grouped = {}
         all_conns = []
         seen_keys = set()
+        _owners, relay_only_pids = self._relay_pids(raw, relay_map)
 
         for conn in raw:
             laddr, raddr = conn.laddr, conn.raddr
@@ -580,6 +598,11 @@ class MonitorThread(threading.Thread):
             )
             all_conns.append(info)
 
+            if conn.pid in relay_only_pids:
+                # 中继进程只做出口（监听 + 接受 + 从绑定网卡外连）：
+                # 连接保留在 all_conns 里供网卡计数，但不单独成行。
+                continue
+
             entry = grouped.setdefault(proc_key, {
                 "name": meta[0], "exe": meta[1], "pid": conn.pid or 0,
                 "conns": [], "sent": 0, "recv": 0, "tcp": 0, "udp": 0,
@@ -606,7 +629,97 @@ class MonitorThread(threading.Thread):
                 self._prev_conn.pop(key, None)
                 self._enabled.discard(key)
 
+        if relay_map:
+            self._attribute_relay(raw, grouped, relay_map, ip2iface)
+
         return grouped, all_conns
+
+    # ---- 本地代理通道归因 ----
+
+    def _relay_ports(self) -> dict:
+        """当前活跃代理端口 → (绑定应用 exe 小写, 出口源 IP)。"""
+        if self._get_relay_map is None:
+            return {}
+        try:
+            return dict(self._get_relay_map() or {})
+        except Exception:
+            return {}
+
+    def _relay_pids(self, raw: list, relay_map: dict) -> tuple:
+        """返回 (持有代理端口的 pid 集合, 其中"只做代理"的 pid 集合)。
+
+        "只做代理" = 该进程的每条连接要么本地端口是代理端口（监听/接受），
+        要么本地 IP 是中继的出口源 IP（真正的外连）。这类进程从应用列表
+        隐藏；只要它还多一条普通连接，就正常按未绑定进程展示。
+        """
+        if not relay_map:
+            return set(), set()
+        owners = set()
+        for conn in raw:
+            laddr = conn.laddr
+            if laddr and conn.pid and int(getattr(laddr, "port", 0) or 0) in relay_map:
+                owners.add(conn.pid)
+        if not owners:
+            return set(), set()
+        src_ips = {v[1] for v in relay_map.values()
+                   if isinstance(v, (tuple, list)) and len(v) >= 2 and v[1]}
+        relay_only = set()
+        for pid in owners:
+            only = True
+            for conn in raw:
+                if conn.pid != pid or not conn.laddr:
+                    continue
+                lip = getattr(conn.laddr, "ip", "") or ""
+                port = int(getattr(conn.laddr, "port", 0) or 0)
+                if port in relay_map or lip in src_ips:
+                    continue
+                only = False
+                break
+            if only:
+                relay_only.add(pid)
+        return owners, relay_only
+
+    def _attribute_relay(self, raw: list, grouped: dict, relay_map: dict,
+                         ip2iface: dict) -> None:
+        """把代理端口的出口记到绑定应用名下（合成连接，via_proxy=True）。
+
+        只有端口上出现 ESTABLISHED 连接（浏览器已连上中继）才归因；找不到
+        该 exe 的进程行时跳过，避免应用未运行时凭空造出幽灵行。合成连接
+        的本地地址是真实的回环端点，网卡取自中继源 IP —— judge() 靠
+        `via_proxy` 让它参与走错线判定。
+        """
+        active = []
+        for conn in raw:
+            laddr = conn.laddr
+            if not laddr or conn.status != "ESTABLISHED":
+                continue
+            port = int(getattr(laddr, "port", 0) or 0)
+            if port in relay_map and port not in active:
+                active.append(port)
+        if not active:
+            return
+
+        by_exe = {}
+        for item in grouped.values():
+            exe = (item.get("exe") or "").lower()
+            if exe:
+                by_exe[exe] = item
+
+        for port in active:
+            value = relay_map[port]
+            if not isinstance(value, (tuple, list)) or len(value) < 2:
+                continue
+            target = by_exe.get(str(value[0]).lower())
+            if target is None:
+                continue
+            iface = ip2iface.get(value[1], ("", False))[0]
+            target["conns"].append(ConnInfo(
+                proto="tcp", laddr_ip="127.0.0.1", laddr_port=port,
+                raddr_ip="", raddr_port=0, status="ESTABLISHED",
+                bytes_in=-1, bytes_out=-1, estats_ok=False,
+                iface_name=iface, is_loopback=True, via_proxy=True,
+            ))
+            target["tcp"] += 1
 
     def _build_proc(self, proc_key: tuple, item: dict, bindings: dict,
                     ip2iface: dict) -> ProcTraffic:
@@ -618,6 +731,7 @@ class MonitorThread(threading.Thread):
         risk, note = judge(bound, tuple(item["conns"]), ip2iface,
                            self._estats_mode,
                            default_ifname=self._default_ifname)
+        note = _note_with_proxy(item["conns"], note)
 
         session = self._session.setdefault(proc_key, [0, 0])
         session[0] += item["sent"]
@@ -669,10 +783,34 @@ def _replace_conn_count(nic: NicRate, count: int) -> NicRate:
     )
 
 
+def _note_with_proxy(conns, note: str) -> str:
+    """代理通道归因的说明后缀：出口网卡 + 是否存在直连实例。
+
+    同一 exe 的多个实例被合并成一行（多开时无法按 pid 拆行），因此用
+    "（含直连实例）"提示这一行里既有经代理的实例、也有绕过代理直连的
+    实例 —— 风险等级取最严重的那条连接，后缀负责说明原因。
+    """
+    via = [c for c in conns if getattr(c, "via_proxy", False)]
+    if not via:
+        return note
+    direct = [c for c in conns
+              if not getattr(c, "via_proxy", False)
+              and not _is_loopback(c.laddr_ip)]
+    ifaces = []
+    for conn in via:
+        if conn.iface_name and conn.iface_name not in ifaces:
+            ifaces.append(conn.iface_name)
+    tail = (f"经本地代理由 {'、'.join(ifaces)} 出口" if ifaces
+            else "经本地代理出口")
+    if direct:
+        tail += "（含直连实例）"
+    return f"{note} · {tail}"
+
+
 def _wrong_iface_names(proc: ProcTraffic, ip2iface: dict) -> str:
     names = []
     for conn in proc.conns:
-        if (conn.iface_name and not conn.is_loopback
+        if (conn.iface_name and (conn.via_proxy or not conn.is_loopback)
                 and conn.iface_name != proc.bound_adapter_name
                 and not ip2iface.get(conn.laddr_ip, ("", False))[1]):
             if conn.iface_name not in names:

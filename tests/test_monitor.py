@@ -237,6 +237,137 @@ class MonitorThreadTest(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
 
+def raw_conn(pid, lip, lport, rip="", rport=0, status="ESTABLISHED", kind=1):
+    """构造一条 psutil 风格的连接快照（供 _sample_conns 直接消费）。"""
+    laddr = SimpleNamespace(ip=lip, port=lport)
+    raddr = SimpleNamespace(ip=rip, port=rport) if rip else ()
+    return SimpleNamespace(pid=pid, laddr=laddr, raddr=raddr,
+                           status=status, type=kind)
+
+
+class ProxyAttributionTest(unittest.TestCase):
+    """代理通道归因：中继连接不冒充野进程，出口记在绑定应用名下。
+
+    `get_relay_map` 的形状由 launcher.relay_map() 固定：
+    {本地监听端口: (绑定应用 exe 小写, 中继出口源 IP)}。
+    """
+
+    EDGE = r"c:\edge\msedge.exe"
+    PY = r"c:\python\pythonw.exe"
+    USB_IP = "192.168.100.100"
+    DEF_IP = "192.168.2.143"
+    USB = "以太网 2"
+    DEF = "以太网"
+
+    def setUp(self):
+        self.map = {self.USB_IP: (self.USB, False),
+                    self.DEF_IP: (self.DEF, False)}
+
+    def _thread(self, relay_map):
+        kwargs = {}
+        if relay_map is not None:
+            kwargs["get_relay_map"] = lambda: relay_map
+        thread = MonitorThread(lambda: {}, **kwargs)
+        thread._estats_mode = 1      # 不对假连接调用 ESTATS
+        return thread
+
+    def _meta(self, pid):
+        return {8000: ("msedge.exe", self.EDGE),
+                8100: ("msedge.exe", self.EDGE),
+                9000: ("pythonw.exe", self.PY)}.get(
+                    pid, (f"pid {pid}", ""))
+
+    def _raw(self, source_ip, extra=()):
+        """中继进程（监听/接受/外连）+ 浏览器到中继的环回连接。"""
+        return [
+            raw_conn(9000, "127.0.0.1", 50001, status="LISTEN"),
+            raw_conn(9000, "127.0.0.1", 50001, "127.0.0.1", 51000),
+            raw_conn(9000, source_ip, 52000, "1.1.1.1", 443),
+            raw_conn(8000, "127.0.0.1", 51000, "127.0.0.1", 50001),
+        ] + list(extra)
+
+    def _grouped(self, thread, raw):
+        with mock.patch.object(thread, "_proc_meta", side_effect=self._meta):
+            return thread._sample_conns(raw, self.map)[0]
+
+    def _row(self, thread, grouped, bound_name, bound_ip):
+        key = ("msedge.exe", self.EDGE)
+        self.assertIn(key, grouped, "代理归因行必须挂在浏览器进程上")
+        bound = adapter(name=bound_name, ip=bound_ip, kind="usb")
+        return thread._build_proc(key, grouped[key],
+                                  {self.EDGE: bound}, self.map)
+
+    def test_relay_egress_attributed_to_bound_app(self):
+        """1) 50001 的回环连接不算野进程；msedge 被判定为绑定到以太网 2。"""
+        thread = self._thread({50001: (self.EDGE, self.USB_IP)})
+        grouped = self._grouped(thread, self._raw(self.USB_IP))
+
+        self.assertNotIn(("pythonw.exe", self.PY), grouped,
+                         "只有代理连接的中继进程不应出现在应用列表里")
+        self.assertIn(("msedge.exe", self.EDGE), grouped)
+
+        item = grouped[("msedge.exe", self.EDGE)]
+        proxy = [c for c in item["conns"] if c.via_proxy]
+        self.assertEqual(1, len(proxy), "应追加一条代理出口合成连接")
+        self.assertEqual(self.USB, proxy[0].iface_name)
+
+        row = self._row(thread, grouped, self.USB, self.USB_IP)
+        self.assertEqual(self.USB, row.bound_adapter_name)
+        self.assertIs(row.risk, RiskLevel.OK, "代理出口在绑定网卡上应判定正常")
+        self.assertNotIn("未绑定", row.note)
+        self.assertIn("经本地代理由 以太网 2 出口", row.note)
+
+    def test_proxy_egress_on_wrong_iface_still_alerts(self):
+        """2) 代理出口在默认网卡、应用绑在 USB → 仍报走错线（不豁免）。"""
+        thread = self._thread({50001: (self.EDGE, self.DEF_IP)})
+        grouped = self._grouped(thread, self._raw(self.DEF_IP))
+        row = self._row(thread, grouped, self.USB, self.USB_IP)
+        self.assertIn(row.risk, (RiskLevel.WRONG_IFACE_ACTIVE,
+                                 RiskLevel.WRONG_IFACE_IDLE))
+        self.assertIn(self.DEF, row.note)
+        self.assertIn(self.USB, row.note)
+
+    def test_without_relay_map_behaviour_unchanged(self):
+        """3) get_relay_map=None：中继照旧算野进程、浏览器行仍是"仅本机环回"。"""
+        thread = self._thread(None)
+        grouped = self._grouped(thread, self._raw(self.USB_IP))
+        self.assertIn(("pythonw.exe", self.PY), grouped,
+                      "无代理回调时中继进程必须照旧出现")
+        item = grouped[("msedge.exe", self.EDGE)]
+        self.assertFalse(any(c.via_proxy for c in item["conns"]))
+        row = self._row(thread, grouped, self.USB, self.USB_IP)
+        self.assertIs(row.risk, RiskLevel.NOT_APPLICABLE_LOOPBACK)
+        # 判定函数本身对普通回环连接的行为不变
+        risk, _ = judge(None, (conn(lip="127.0.0.1", loop=True),), IP_MAP, 0)
+        self.assertIs(risk, RiskLevel.NOT_APPLICABLE_LOOPBACK)
+
+    def test_relay_process_visible_when_it_has_other_connections(self):
+        """4) 中继只有代理连接时隐藏；多一条普通连接时以未绑定出现。"""
+        relay_map = {50001: (self.EDGE, self.USB_IP)}
+        thread = self._thread(relay_map)
+        only_relay = self._grouped(thread, self._raw(self.USB_IP))
+        self.assertNotIn(("pythonw.exe", self.PY), only_relay)
+
+        extra = raw_conn(9000, self.DEF_IP, 52100, "9.9.9.9", 80)
+        mixed = self._grouped(thread, self._raw(self.USB_IP, [extra]))
+        key = ("pythonw.exe", self.PY)
+        self.assertIn(key, mixed, "还有普通连接的中继进程不得整条藏掉")
+        row = thread._build_proc(key, mixed[key], {}, self.map)
+        self.assertIn(row.risk, (RiskLevel.UNBOUND_DEFAULT,
+                                 RiskLevel.UNBOUND_OFF_DEFAULT))
+
+    def test_mixed_proxy_and_direct_instances_report_worst(self):
+        """5) 同 exe 一个实例走代理、一个直连默认线 → 按最严重判定并注明。"""
+        thread = self._thread({50001: (self.EDGE, self.USB_IP)})
+        direct = raw_conn(8100, self.DEF_IP, 53000, "1.1.1.1", 443)
+        grouped = self._grouped(thread, self._raw(self.USB_IP, [direct]))
+        row = self._row(thread, grouped, self.USB, self.USB_IP)
+        self.assertIs(row.risk, RiskLevel.WRONG_IFACE_IDLE,
+                      "直连实例走了默认线，整行必须按最严重的那条判")
+        self.assertIn("（含直连实例）", row.note)
+        self.assertIn(self.DEF, row.note)
+
+
 def _fake_counter(sent=10, recv=20):
     return SimpleNamespace(bytes_sent=sent, bytes_recv=recv)
 

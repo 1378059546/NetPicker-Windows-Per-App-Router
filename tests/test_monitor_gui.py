@@ -35,6 +35,14 @@ def _proc(name: str, iface: str,
                        tcp_count=1, udp_count=0, conns=(_conn(iface),))
 
 
+def _proxy_conn(iface: str) -> ConnInfo:
+    """代理出口的合成连接（本地是回环端点，出口网卡由 iface 表达）。"""
+    return ConnInfo(proto="tcp", laddr_ip="127.0.0.1", laddr_port=50001,
+                    raddr_ip="", raddr_port=0, status="ESTABLISHED",
+                    bytes_in=-1, bytes_out=-1, estats_ok=False,
+                    iface_name=iface, is_loopback=True, via_proxy=True)
+
+
 def _unbound_proc(name: str, ifaces, default_ifname: str) -> ProcTraffic:
     """未绑定进程，risk 由真实 `judge()` 依据其连接算出（与采样同源）。"""
     conns = tuple(_conn(iface) for iface in ifaces)
@@ -242,6 +250,35 @@ class MonitorViewSmokeTest(unittest.TestCase):
             # 会用改动过的内存数据覆盖刚恢复的文件。
             self.app.config_data = storage.load_config()
             self.app._reload_cards()
+
+    def test_18_proxy_row_shows_badge(self):
+        """代理归因行：应用名后出现「代理出口」标记，颜色用 proxy 徽标色。"""
+        self._ensure_monitor()
+        view = self.app.monitor_view
+        snap = self._wait_snapshot()
+        default_name = snap.default_ifname
+        other = next((n for n in snap.nics if n != default_name), None)
+        if other is None:
+            self.skipTest("本机只有一张网卡，无法构造代理出口网卡")
+        proc = ProcTraffic(pid=1, name="msedge.exe", exe_path="C:\\msedge.exe",
+                           bound_adapter_id="{proxy}", bound_adapter_name=other,
+                           risk=RiskLevel.OK, sent_bps=0.0, recv_bps=0.0,
+                           session_sent=0, session_recv=0,
+                           tcp_count=1, udp_count=0,
+                           conns=(_proxy_conn(other),))
+        try:
+            view._draw_row(0, proc, 0, 900, default_name)
+            items = view._rows["row0"]
+            self.assertIn("proxy", items, "代理归因行缺少「代理出口」标记")
+            text = view.list_canvas.itemcget(items["proxy"], "text")
+            self.assertIn("代理出口", text)
+            self.assertEqual(theme.ROUTE_BADGE["proxy"][1],
+                             view.list_canvas.itemcget(items["proxy"], "fill"),
+                             "标记颜色必须用 proxy 徽标的 fg")
+        finally:
+            view.list_canvas.delete("row0")
+            view._rows.pop("row0", None)
+            view._row_keys = ()
 
     def test_07_switch_again_restarts_cleanly(self):
         self.app._toggle_view("monitor")
