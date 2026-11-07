@@ -17,3 +17,7 @@ dist/
 *.tmp
 *.log
 config.json
+
+# 一次性取证脚本（poc/socks_relay.py 是原型，保留入库）
+poc/tmp_*.py
+poc/verify_*.py
