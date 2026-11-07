@@ -460,6 +460,7 @@ class AdapterCard(tk.Canvas):
         self.host = host
         self.dropping = False
         self.running = set()          # 运行中的应用下标
+        self.proxy_warned = set()     # 代理参数未生效的应用下标（红徽标）
         self._toast_text = ""
         self._toast_ok = True
         self._toast_job = None
@@ -498,6 +499,7 @@ class AdapterCard(tk.Canvas):
         self._cancel_tooltip()
         self.apps = list(apps)
         self.running = {i for i in self.running if i < len(self.apps)}
+        self.proxy_warned = {i for i in self.proxy_warned if i < len(self.apps)}
         self._draw()
 
     def set_running(self, idx: int, running: bool) -> None:
@@ -506,6 +508,14 @@ class AdapterCard(tk.Canvas):
             self.running.add(idx)
         else:
             self.running.discard(idx)
+        self._draw()
+
+    def set_proxy_warning(self, idx: int, warned: bool) -> None:
+        """通道徽标切换为「⚠ 代理未生效」红色告警（或恢复）。"""
+        if warned:
+            self.proxy_warned.add(idx)
+        else:
+            self.proxy_warned.discard(idx)
         self._draw()
 
     def toast(self, text: str, ok: bool = True) -> None:
@@ -619,25 +629,34 @@ class AdapterCard(tk.Canvas):
 
             # 通道徽标（名称下方小胶囊）：点击/悬停显示判定理由，不触发启动
             route = storage.get_route(app)
-            badge_bg, badge_fg = theme.ROUTE_BADGE.get(
-                route, theme.ROUTE_BADGE["auto"])
+            warned = i in self.proxy_warned
+            if warned:
+                badge_bg = theme.RISK_COLOR["wrong_idle"]
+                badge_fg = theme.CARD_BG
+                label = "⚠ 代理未生效"
+                half = 34
+            else:
+                badge_bg, badge_fg = theme.ROUTE_BADGE.get(
+                    route, theme.ROUTE_BADGE["auto"])
+                label = theme.ROUTE_LABEL[route]
+                half = 24
             # 族视图行：族：{族名} +N（点击弹只读成员列表）
             fam = self._family_of(app)
-            if fam is not None:
+            if fam is not None and not warned:
                 self._draw_family_tag(cx, cy, fam, i)
                 # 族行占用左侧，徽标右移，避免重叠
                 round_rect(self, cx + 18, cy + 64, cx + 44, cy + 80, 8,
                            fill=badge_bg, outline="", tags=("route_badge",
                                                             f"route{i}"))
                 self.create_text(cx + 31, cy + 72,
-                                 text=theme.ROUTE_LABEL[route],
+                                 text=label,
                                  font=theme.FONT_BADGE, fill=badge_fg,
                                  tags=("route_badge", f"route{i}"))
             else:
-                round_rect(self, cx - 24, cy + 64, cx + 24, cy + 80, 8,
+                round_rect(self, cx - half, cy + 64, cx + half, cy + 80, 8,
                            fill=badge_bg, outline="", tags=("route_badge",
                                                             f"route{i}"))
-                self.create_text(cx, cy + 72, text=theme.ROUTE_LABEL[route],
+                self.create_text(cx, cy + 72, text=label,
                                  font=theme.FONT_BADGE, fill=badge_fg,
                                  tags=("route_badge", f"route{i}"))
 
@@ -1535,31 +1554,36 @@ class NetPickerApp(TkinterDnD.Tk):
             return
         if handle.mode == "proxy":
             self._announce_launch(handle, card, idx, adapter, app)
-            # 命令行探测在 3 秒窗口后才有结论：成功了什么都不做，失败了纠错
-            self.after(1600, lambda: self._verify_verified(handle, card, idx))
+            # 命令行探测窗口 3 秒：到点后再给结论，只提示/告警，不动进程
+            self.after(3500, lambda: self._verify_proxy_args(handle, card, idx))
 
-    def _verify_verified(self, handle, card, idx: int) -> None:
-        """3.1 秒后看命令行探测结论：没有代理参数就撤回「已启动」。"""
-        if not self.winfo_exists() or handle not in self._launch_handles:
+    def _verify_proxy_args(self, handle, card, idx: int) -> None:
+        """3.5 秒后看命令行探测结论：没下发代理参数就红字 + 红徽标。
+
+        用户可能正在用这个浏览器，所以不结束进程、不动绿点，只做视觉与
+        文案；徽标在 handle.verified 为真时恢复成正常通道徽标。
+        """
+        if not self.winfo_exists():
             return
-        if handle.mode != "proxy" or handle.verified or not handle.verify_reason:
+        if handle.mode != "proxy":
             return
-        reason = handle.verify_reason
-        try:
-            handle.stop()
-        except Exception:
-            pass
-        try:
-            self._launch_handles.remove(handle)
-        except ValueError:
-            pass
-        card.set_running(idx, False)
-        card.toast(reason, ok=False)
+        set_warning = getattr(card, "set_proxy_warning", None)
+        if handle.verified:
+            if set_warning is not None:
+                set_warning(idx, False)
+            return
+        reason = handle.verify_reason or "代理参数未生效"
+        if set_warning is not None:
+            set_warning(idx, True)
+        card.toast(f"未检测到代理参数：{reason}", ok=False)
 
     def _announce_launch(self, handle, card, idx: int, adapter: Adapter,
                          app: dict) -> None:
         """启动成功：绿点、通道 toast、族摘要、哨兵、退出轮询。"""
         card.set_running(idx, True)
+        set_warning = getattr(card, "set_proxy_warning", None)
+        if set_warning is not None:
+            set_warning(idx, False)   # 重新启动时清掉上一次的告警徽标
         channel = "本地代理" if handle.mode == "proxy" else "注入"
         text = f"已通过 {channel} 启动（出口 {adapter.name}）"
         if handle.note:

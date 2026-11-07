@@ -289,6 +289,10 @@ class LaunchProxiedTest(unittest.TestCase):
                 r"D:\Apps\My Browser.exe"), path)
             other = launcher.profile_dir_for(r"D:\Apps\Other.exe")
             self.assertNotEqual(other, path)
+            # 同名 exe 装在不同目录：stem 相同，靠路径哈希区分
+            a = launcher.profile_dir_for(r"D:\A\app.exe")
+            b = launcher.profile_dir_for(r"D:\B\app.exe")
+            self.assertNotEqual(a, b, "同名不同目录的 exe 不能共用一个配置目录")
 
     def test_relay_map_tracks_live_port(self):
         """relay_map：启动后含该端口，handle.stop() 后立即移除。"""
@@ -344,22 +348,35 @@ class LaunchProxiedTest(unittest.TestCase):
 
     def test_profile_instances_filters_browser_role(self):
         """profile_instances：只认带该 --user-data-dir 的 browser 角色。"""
+        class P:
+            def __init__(self, pid, cmd, name="msedge.exe"):
+                self.info = {"pid": pid, "name": name}
+                self._cmd = cmd
+
+            def cmdline(self):
+                return self._cmd
+
         root = Path(r"C:\Users\x\AppData\Local\NetPicker\profiles\msedge-ab12cd34")
-        rows = [
-            {"pid": 1, "cmdline": ["msedge.exe",
-                                   f"--user-data-dir={root}"]},
-            {"pid": 2, "cmdline": ["msedge.exe", f"--user-data-dir={root}",
-                                   "--type=renderer"]},
-            {"pid": 3, "cmdline": ["msedge.exe",
-                                   "--user-data-dir=C:\\other"]},
+        procs = [
+            P(1, ["msedge.exe", f"--user-data-dir={root}"]),
+            P(2, ["msedge.exe", f"--user-data-dir={root}", "--type=renderer"]),
+            P(3, ["msedge.exe", "--user-data-dir=C:\\other"]),
+            P(4, ["msedge.exe", f"--user-data-dir={root}"], name="chrome.exe"),
         ]
-        procs = [mock.Mock(info=row) for row in rows]
         with mock.patch.object(launcher.psutil, "process_iter",
                                return_value=procs):
-            self.assertEqual(launcher.profile_instances(root), [1])
+            # 不给名字时按命令行匹配：同名目录的 4 号也算（名字只是性能筛）
+            self.assertEqual(launcher.profile_instances(root), [1, 4])
+            # 给了进程名候选后，先把别的进程筛掉（性能路径）
+            self.assertEqual(
+                launcher.profile_instances(root, ["msedge.exe"]), [1])
 
     def test_live_pids_merges_profile_and_launcher_process(self):
-        """live_pids：目录里的 browser + 启动进程去重合并。"""
+        """live_pids：目录里的 browser + 启动进程去重合并。
+
+        关键：LaunchHandle 自己的 stub 已退出，但目录里还有 browser 活着时，
+        live_pids() 必须非空——否则卡片会被判成「已停止」。
+        """
         proc = mock.Mock()
         proc.pid = 4321
         proc.poll.return_value = None
@@ -368,22 +385,29 @@ class LaunchProxiedTest(unittest.TestCase):
         with mock.patch.object(launcher, "profile_instances",
                                return_value=[111, 4321]):
             self.assertEqual(handle.live_pids(), [111, 4321])
-        proc.poll.return_value = 0
+        proc.poll.return_value = 0          # stub 已退
+        with mock.patch.object(launcher, "profile_instances",
+                               return_value=[222]):
+            self.assertEqual(handle.live_pids(), [222],
+                             "目录里仍有 browser 就不能判退出")
         with mock.patch.object(launcher, "profile_instances",
                                return_value=[]):
             self.assertEqual(handle.live_pids(), [])
 
     def test_verify_failure_cleans_up_and_unregisters(self):
-        """自检失败：关 relay、kill_tree 一次、relay_map 无残留、verified=False。"""
+        """能读到命令行但没有代理参数（参数被吞）→ 清场：杀树、关中继、撤登记。"""
         proc = mock.Mock()
         proc.pid = 8888
         proc.poll.return_value = None          # 进程还活着，但命令行没有代理参数
         handle = launcher.LaunchHandle(mode="proxy", proc=proc,
-                                       relay=mock.Mock(), port=17998)
+                                       relay=mock.Mock(), port=17998,
+                                       profile_dir=Path(r"C:\p"))
         launcher._RELAY_REGISTRY[17998] = ("x.exe", "127.0.0.1")
         try:
-            with mock.patch.object(launcher, "_proxy_applied",
-                                   return_value=False), \
+            with mock.patch.object(launcher, "profile_instances",
+                                   return_value=[8888]), \
+                    mock.patch.object(launcher, "_cmdline_of",
+                                      return_value="msedge.exe about:blank"), \
                     mock.patch.object(launcher, "kill_tree") as fake_kill:
                 ok = launcher._verify_handle(handle, timeout=0.3,
                                              interval=0.05)
@@ -391,13 +415,40 @@ class LaunchProxiedTest(unittest.TestCase):
             self.assertFalse(handle.verified)
             self.assertIn("没有我们下发的代理参数", handle.verify_reason)
             fake_kill.assert_called_once_with(8888)
-            handle.relay.stop.assert_called()
-            self.assertNotIn(17998, launcher.relay_map())
+            handle.relay.stop.assert_called_once()
+            self.assertNotIn(17998, launcher.relay_map(), "清场后中继不应再登记")
         finally:
             launcher._RELAY_REGISTRY.pop(17998, None)
 
+    def test_verify_unreadable_cmdline_does_not_kill(self):
+        """命令行一个都读不到（权限/已退出）→ 只写原因，绝不杀进程、不关中继。"""
+        proc = mock.Mock()
+        proc.pid = 999
+        proc.poll.return_value = None
+        relay = mock.Mock()
+        handle = launcher.LaunchHandle(mode="proxy", proc=proc, relay=relay,
+                                       port=17997,
+                                       profile_dir=Path(r"C:\p"))
+        launcher._RELAY_REGISTRY[17997] = ("x.exe", "127.0.0.1")
+        try:
+            with mock.patch.object(launcher, "profile_instances",
+                                   return_value=[999]), \
+                    mock.patch.object(launcher, "_cmdline_of",
+                                      return_value=""), \
+                    mock.patch.object(launcher, "kill_tree") as fake_kill:
+                ok = launcher._verify_handle(handle, timeout=0.3,
+                                             interval=0.05)
+            self.assertFalse(ok)
+            self.assertFalse(handle.verified)
+            self.assertIn("无法读取", handle.verify_reason)
+            fake_kill.assert_not_called()
+            relay.stop.assert_not_called()
+            self.assertIn(17997, launcher.relay_map(), "不能替用户结束浏览器")
+        finally:
+            launcher._RELAY_REGISTRY.pop(17997, None)
+
     def test_verify_handle_detects_stub_exit(self):
-        """自检：Popen 进程提前退出（单实例 stub）→ 判定失败。"""
+        """自检：Popen 进程提前退出（单实例 stub）→ 判定失败，不杀任何东西。"""
         proc = mock.Mock()
         proc.pid = 6666
         proc.poll.return_value = 0
@@ -408,43 +459,80 @@ class LaunchProxiedTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertFalse(handle.verified)
         self.assertIn("提前退出", handle.verify_reason)
-        fake_kill.assert_called_once_with(6666)
+        fake_kill.assert_not_called()
 
-    def test_verify_handle_ok_when_tree_has_proxy(self):
-        """自检：进程树里存在带本 relay 端口的 proxy 参数 → verified=True。"""
+    def test_probe_sets_verified_from_cmdline(self):
+        """探测：命令行含本端口 proxy → True；不含 → False + 原因。"""
         proc = mock.Mock()
         proc.pid = 7777
         proc.poll.return_value = None
         handle = launcher.LaunchHandle(mode="proxy", proc=proc,
-                                       relay=mock.Mock(), port=17999)
+                                       relay=mock.Mock(), port=17999,
+                                       profile_dir=Path(r"C:\p"))
+        good = "msedge.exe --proxy-server=socks5://127.0.0.1:17999"
+        with mock.patch.object(launcher, "profile_instances",
+                               return_value=[111]), \
+                mock.patch.object(launcher, "_cmdline_of", return_value=good):
+            self.assertTrue(launcher._verify_handle(handle, timeout=1.0,
+                                                    interval=0.05))
+        self.assertTrue(handle.verified)
+        self.assertEqual(handle.verify_reason, "")
+
+        handle2 = launcher.LaunchHandle(mode="proxy", proc=proc,
+                                        relay=mock.Mock(), port=17999,
+                                        profile_dir=Path(r"C:\p"))
+        with mock.patch.object(launcher, "profile_instances",
+                               return_value=[111]), \
+                mock.patch.object(launcher, "_cmdline_of",
+                                  return_value="msedge.exe about:blank"), \
+                mock.patch.object(launcher, "kill_tree"):
+            self.assertFalse(launcher._verify_handle(handle2, timeout=0.3,
+                                                     interval=0.05))
+        self.assertFalse(handle2.verified)
+        self.assertTrue(handle2.verify_reason)
+
+    def test_verify_handle_ok_when_cmdline_has_proxy(self):
+        """自检：任一 browser 进程命令行带本 relay 端口 → verified=True。"""
+        proc = mock.Mock()
+        proc.pid = 7777
+        proc.poll.return_value = None
+        handle = launcher.LaunchHandle(mode="proxy", proc=proc,
+                                       relay=mock.Mock(), port=17999,
+                                       profile_dir=Path(r"C:\p"))
 
         fake_root = mock.Mock()
         fake_root.cmdline.return_value = [
             "msedge.exe", "--proxy-server=socks5://127.0.0.1:17999"]
-        fake_root.children.return_value = []
-        with mock.patch.object(launcher.psutil, "Process",
-                               return_value=fake_root):
+        with mock.patch.object(launcher, "profile_instances",
+                               return_value=[7777]), \
+                mock.patch.object(launcher.psutil, "Process",
+                                  return_value=fake_root):
             ok = launcher._verify_handle(handle, timeout=0.5, interval=0.05)
         self.assertTrue(ok, handle.verify_reason)
         self.assertTrue(handle.verified)
         self.assertEqual(handle.verify_reason, "")
 
     def test_verify_runs_in_background_by_default(self):
-        """launch_proxied 默认不阻塞：只起后台探测线程，不等待结论。"""
+        """launch_proxied 默认不阻塞：探测在后台，调用返回 < 0.5 秒。"""
         proc = mock.Mock()
         proc.pid = 9999
         proc.poll.return_value = None
         tmp_root = Path(tempfile.mkdtemp(prefix="np_profiles_"))
         self._track(lambda: shutil.rmtree(tmp_root, ignore_errors=True))
+        slow_probe = lambda *a, **k: time.sleep(3)      # noqa: E731
         with mock.patch.object(launcher, "PROFILE_ROOT", tmp_root), \
                 mock.patch.object(launcher.subprocess, "Popen",
                                   return_value=proc), \
-                mock.patch.object(launcher, "_start_verify") as fake_start, \
+                mock.patch.object(launcher, "_verify_handle",
+                                  side_effect=slow_probe), \
                 mock.patch.object(launcher, "register_handle"):
+            started = time.monotonic()
             handle = launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD), [])
+            elapsed = time.monotonic() - started
         try:
-            fake_start.assert_called_once_with(handle)
+            self.assertLess(elapsed, 0.5, f"启动被探测阻塞了 {elapsed:.2f}s")
             self.assertFalse(handle.verified, "调用方返回时探测尚未出结论")
+            self.assertEqual(handle.verify_port, handle.port)
         finally:
             handle.stop()
 

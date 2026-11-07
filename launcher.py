@@ -79,6 +79,7 @@ class LaunchHandle:
     source_ip: str = ""               # 中继出口网卡 IP
     verified: bool = False            # 命令行探测：本 relay 的代理参数已落到 browser
     verify_reason: str = ""           # 探测失败/未完成的原因（用户可读）
+    verify_port: int = 0              # 探测针对的中继端口（0 = 未登记）
     _watchdog_started: bool = field(default=False, repr=False)
 
     @property
@@ -101,7 +102,7 @@ class LaunchHandle:
 
     def live_pids(self) -> list:
         """该实例还活着的 pid：配置目录里的 browser 进程 + 启动出来的进程。"""
-        pids = profile_instances(self.profile_dir)
+        pids = profile_instances(self.profile_dir, _exe_names(self.app_exe))
         if self.alive():
             pids.append(self.proc.pid)
         return list(dict.fromkeys(pids))
@@ -358,29 +359,42 @@ def profile_dir_for(exe_path) -> Path:
     return path
 
 
-def profile_instances(profile_dir) -> list:
+def profile_instances(profile_dir, names=None) -> list:
     """命令行里带该 --user-data-dir 且角色为 browser（无 --type=）的 pid。
 
+    names 给定时先按进程名过滤再读命令行：cmdline 是逐个进程读 PEB，360
+    个进程要 1 秒；按名字先筛只剩个位数，启动路径才不会被拖慢。
     psutil 不可用或任何异常时返回空列表——调用方按"没有实例"处理。
     """
     if profile_dir is None:
         return []
     needle = f"--user-data-dir={profile_dir}".lower().replace("/", "\\")
+    wanted = {str(n).lower() for n in names} if names else None
     pids = []
     try:
-        for proc in psutil.process_iter(["pid", "cmdline"]):
+        for proc in psutil.process_iter(["pid", "name"]):
+            info = proc.info
+            if wanted is not None and (info.get("name") or "").lower() not in wanted:
+                continue
             try:
-                cmd = " ".join(proc.info.get("cmdline") or []).lower()
+                cmd = " ".join(proc.cmdline())
             except Exception:
                 continue
-            if needle not in cmd.replace("/", "\\"):
+            cmd = cmd.lower().replace("/", "\\")
+            if needle not in cmd:
                 continue
             if "--type=" in cmd:      # 子进程（renderer/gpu/utility）不算实例
                 continue
-            pids.append(proc.info["pid"])
+            pids.append(info["pid"])
     except Exception:
         return []
     return pids
+
+
+def _exe_names(exe_path) -> list:
+    """进程名候选（Windows 上 name 就是文件名）。"""
+    name = Path(str(exe_path or "")).name.lower()
+    return [name] if name else []
 
 
 def _has_user_data_dir(args: list) -> bool:
@@ -445,90 +459,82 @@ def stop_all() -> None:
 
 # ---- 启动自检 ----------------------------------------------------------
 
-def _cmdline_has_proxy(cmdline: str, port: int) -> bool:
-    """进程命令行是否带本 relay 的 proxy 参数（兼容带引号写法）。"""
-    return ("--proxy-server" in cmdline
-            and f"socks5://127.0.0.1:{port}" in cmdline)
-
-
-def _tree_has_proxy(handle: LaunchHandle) -> bool:
-    """启动出来的进程树里，是否有带本 relay 端口的 --proxy-server。"""
+def _cmdline_of(pid) -> str:
+    """进程命令行（空格拼接）；拿不到返回空串。"""
     try:
-        root = psutil.Process(handle.proc.pid)
-        candidates = [root]
-        try:
-            candidates += root.children(recursive=True)
-        except psutil.Error:
-            pass
-    except psutil.Error:
-        return False
-    for proc in candidates:
-        try:
-            cmd = " ".join(proc.cmdline())
-        except (psutil.Error, OSError):
-            continue
-        if _cmdline_has_proxy(cmd, handle.port):
-            return True
-    return False
-
-
-def _proxy_applied(handle: LaunchHandle) -> bool:
-    """代理参数是否落到了某个 browser 进程上（两种 profile 都适用）。"""
-    if handle.profile_dir is not None:
-        for pid in profile_instances(handle.profile_dir):
-            try:
-                cmd = " ".join(psutil.Process(pid).cmdline())
-            except (psutil.Error, OSError):
-                continue
-            if _cmdline_has_proxy(cmd, handle.port):
-                return True
-    return _tree_has_proxy(handle)
+        return " ".join(psutil.Process(int(pid)).cmdline())
+    except Exception:
+        return ""
 
 
 def _cleanup_failed_verify(handle: LaunchHandle) -> None:
-    """自检被判失败时清场：关中继、撤登记、结束这次启动的进程树。"""
+    """确认代理参数被吞时清场：结束这次启动的进程树、关中继、撤登记。"""
+    try:
+        kill_tree(handle.proc.pid)
+    except Exception:
+        pass
     try:
         handle.stop()
     except Exception:
         pass
     try:
-        kill_tree(handle.proc.pid)
+        unregister_handle(handle)
     except Exception:
         pass
 
 
 def _verify_handle(handle: LaunchHandle, timeout: float = 3.0,
                    interval: float = 0.2) -> bool:
-    """轮询到代理参数生效为止（同步体，供后台线程调用）。
+    """轮询命令行，确认代理参数落到了 browser 进程上（供后台线程调用）。
 
-    结果写入 handle.verified / verify_reason；失败时顺手清场，避免
-    「自检失败但 relay 还在监听」。stub 早退会在第一轮就被抓住。
+    结局分三种，关键区别是"命令行读不到"不能当成"参数被吞"：
+    - 读到带本端口的 --proxy-server → verified=True；
+    - 读到非空命令行但不含本端口 → 参数确实没生效，清场（结束进程树，
+      否则用户以为在走代理、其实裸奔）；
+    - 一个命令行都读不到（权限不足/进程刚退出）→ 只写原因、不动进程，
+      避免把正常工作的浏览器误杀。
     """
+    needle = f"--proxy-server=socks5://127.0.0.1:{handle.port}"
     deadline = time.monotonic() + timeout
+    saw_readable = False            # 至少有一个 pid 读到非空命令行
     while time.monotonic() < deadline:
         if handle.proc.poll() is not None:
             handle.verified = False
             handle.verify_reason = ("浏览器进程已提前退出，代理参数未生效（可能"
                                     "被已在运行的实例接管）；请关闭该应用后重试")
-            _cleanup_failed_verify(handle)
             return False
-        if _proxy_applied(handle):
-            handle.verified = True
-            handle.verify_reason = ""
-            return True
+        pids = profile_instances(handle.profile_dir,
+                                 _exe_names(handle.app_exe)) \
+            if handle.profile_dir is not None else [handle.proc.pid]
+        if handle.proc.pid not in pids:
+            pids.append(handle.proc.pid)
+        for pid in pids:
+            cmd = _cmdline_of(pid)
+            if not cmd:
+                continue
+            saw_readable = True
+            if needle in cmd:
+                handle.verified = True
+                handle.verify_reason = ""
+                return True
         time.sleep(interval)
     handle.verified = False
-    handle.verify_reason = ("进程在运行，但命令行里没有我们下发的代理参数——"
-                            "可能被已有实例接管")
+    if not saw_readable:
+        handle.verify_reason = ("无法读取该应用的进程命令行（权限不足或进程已"
+                                "退出），未能确认代理参数")
+        return False
+    handle.verify_reason = ("进程在运行，但命令行里没有我们下发的代理参数"
+                            "——可能被已有实例接管")
     _cleanup_failed_verify(handle)
     return False
 
 
 def _start_verify(handle: LaunchHandle, timeout: float = 3.0) -> None:
     """非阻塞自检：起守护线程探测，调用方立即返回。"""
+    handle.verify_port = handle.port
     threading.Thread(target=_verify_handle, args=(handle, timeout),
                      daemon=True,
-                     name=f"launch-verify-{handle.proc.pid}").start()
+                     name=f"cli-probe-{handle.port}").start()
 
 
 # ---- 进程树清理 --------------------------------------------------------
@@ -600,7 +606,7 @@ def launch_proxied(ip: str, exe_path: str, args: list,
     profile_created = False
     if not _has_user_data_dir(args):
         profile_dir = _profile_path(target)
-        running = profile_instances(profile_dir)
+        running = profile_instances(profile_dir, _exe_names(target))
         if running:
             raise AlreadyRunning(
                 f"该应用已在运行（PID {running[0]}，NetPicker 配置目录），"
@@ -646,7 +652,8 @@ def launch_proxied(ip: str, exe_path: str, args: list,
 
     handle = LaunchHandle(mode="proxy", proc=proc, relay=relay, port=port,
                           app_exe=str(target), profile_dir=profile_dir,
-                          profile_created=profile_created, source_ip=ip)
+                          profile_created=profile_created, source_ip=ip,
+                          verify_port=port)
     _RELAY_REGISTRY[port] = (str(target).lower(), ip)
 
     if verify:

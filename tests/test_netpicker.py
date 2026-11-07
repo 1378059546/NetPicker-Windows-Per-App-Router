@@ -680,6 +680,13 @@ class _FakeCard:
         self.reloads = 0
         self.apps: list = []
         self.running: set = set()
+        self.proxy_warned: set = set()
+
+    def set_proxy_warning(self, idx: int, warned: bool) -> None:
+        if warned:
+            self.proxy_warned.add(idx)
+        else:
+            self.proxy_warned.discard(idx)
 
     def set_running(self, idx: int, running: bool) -> None:
         if running:
@@ -1216,8 +1223,8 @@ class LaunchVerifyTest(unittest.TestCase):
         handle.stop.assert_called_once()
         self.assertNotIn(handle, host._launch_handles, "失败句柄应从持有列表移除")
 
-    def test_verified_failure_withdraws_running_state(self) -> None:
-        """命令行探测失败（进程在但没代理参数）→ 撤回绿点并给出原因。"""
+    def test_verified_failure_flags_badge_without_killing(self) -> None:
+        """探测失败：只提示 + 红徽标，不动绿点、不结束进程。"""
         handle = mock.Mock()
         handle.mode = "proxy"
         handle.verified = False
@@ -1228,11 +1235,27 @@ class LaunchVerifyTest(unittest.TestCase):
         card = _FakeCard()
         card.running.add(0)
 
-        self.app_mod.NetPickerApp._verify_verified(host, handle, card, 0)
+        self.app_mod.NetPickerApp._verify_proxy_args(host, handle, card, 0)
 
-        self.assertNotIn(0, card.running)
+        self.assertIn(0, card.running, "不能擅自判成未运行")
+        self.assertIn(0, card.proxy_warned, "徽标应切到 ⚠ 代理未生效")
         msg, ok = card.toasts[-1]
         self.assertFalse(ok)
+        self.assertTrue(msg.startswith("未检测到代理参数："), msg)
         self.assertIn("没有我们下发的代理参数", msg)
-        handle.stop.assert_called_once()
-        self.assertNotIn(handle, host._launch_handles)
+        handle.stop.assert_not_called()
+
+    def test_verified_success_clears_badge(self) -> None:
+        """探测成功：清掉告警徽标，不弹红字。"""
+        handle = mock.Mock()
+        handle.mode = "proxy"
+        handle.verified = True
+        handle.verify_reason = ""
+        host = _VerifyHost([handle])
+        card = _FakeCard()
+        card.proxy_warned.add(0)
+
+        self.app_mod.NetPickerApp._verify_proxy_args(host, handle, card, 0)
+
+        self.assertNotIn(0, card.proxy_warned)
+        self.assertEqual(card.toasts, [])
