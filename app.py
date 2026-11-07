@@ -15,6 +15,7 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 
 import chrome
 import discovery
+import family_sentinel
 import storage
 import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
@@ -144,7 +145,7 @@ class FamilyConfirmDialog(tk.Toplevel):
     def __init__(self, host, adapter, app_entry, result, on_confirm):
         super().__init__(host)
         self.configure(bg=theme.BG)
-        chrome.apply_dialog_chrome(self)   # 深色标题栏 + 圆角（静默降级）
+        chrome.apply_dialog_chrome(self, theme.TITLEBAR_BG)
         self.title("发现应用族")
         self.transient(host)
         self.resizable(False, False)
@@ -276,10 +277,11 @@ class FamilyConfirmDialog(tk.Toplevel):
 class FamilyInfoDialog(tk.Toplevel):
     """只读族视图：成员 label / 来源 / 通道 / 置信度 + 覆盖语义说明。"""
 
-    def __init__(self, master, adapter, app_entry, config: dict):
+    def __init__(self, master, adapter, app_entry, config: dict,
+                 member_status: dict | None = None):
         super().__init__(master)
         self.configure(bg=theme.BG)
-        chrome.apply_dialog_chrome(self)   # 深色标题栏 + 圆角（静默降级）
+        chrome.apply_dialog_chrome(self, theme.TITLEBAR_BG)
         self.title("应用族")
         self.transient(master)
         self.resizable(False, False)
@@ -292,6 +294,11 @@ class FamilyInfoDialog(tk.Toplevel):
                  font=theme.FONT_NAME, bg=theme.CARD_BG,
                  fg=theme.TEXT).pack(anchor="w", padx=20, pady=(16, 8))
 
+        # 哨兵最近一轮 classify：label → [pid 状态]，无数据 = 未运行
+        by_label: dict = {}
+        for info in (member_status or {}).values():
+            by_label.setdefault(info.get("label"), []).append(info)
+
         route = storage.get_route(app_entry)
         main_mode = route if route in ("inject", "proxy") \
             else detect_route_mode(app_entry.get("exe_path", ""))
@@ -301,6 +308,13 @@ class FamilyInfoDialog(tk.Toplevel):
             ch_color = CHANNEL_COLORS.get(ch, "#7aa9ff")
             source = SOURCE_TEXT.get(m.get("source"), m.get("source", ""))
             conf = CONFIDENCE_TEXT.get(m.get("confidence"), "待确认")
+            entries = by_label.get(m.get("label")) or []
+            if entries and any(e.get("covered") for e in entries):
+                state, state_color = "已覆盖", "#3ddc84"
+            elif entries and any(e.get("online") for e in entries):
+                state, state_color = "未覆盖且联网", "#ff6b6b"
+            else:
+                state, state_color = "未运行", theme.TEXT_FAINT
             row = tk.Frame(self, bg=theme.CARD_BG)
             row.pack(fill="x", padx=20, pady=2)
             tk.Label(row, text=m.get("label", "?"), font=theme.FONT_BTN,
@@ -311,8 +325,12 @@ class FamilyInfoDialog(tk.Toplevel):
             tk.Label(row, text=CHANNEL_TEXT.get(ch, ch), font=theme.FONT_BADGE,
                      bg=theme.CARD_BG, fg=ch_color,
                      width=6, anchor="w").pack(side="left")
+            tk.Label(row, text=state, font=theme.FONT_BADGE,
+                     bg=theme.CARD_BG, fg=state_color,
+                     width=12, anchor="e").pack(side="right")
             tk.Label(row, text=conf, font=theme.FONT_TINY, bg=theme.CARD_BG,
-                     fg=theme.TEXT_FAINT, anchor="e").pack(side="right")
+                     fg=theme.TEXT_FAINT, anchor="e").pack(side="right",
+                                                           padx=(0, 8))
         if not members:
             tk.Label(self, text="（族内暂无其他成员）", font=theme.FONT_SUB,
                      bg=theme.CARD_BG, fg=theme.TEXT_DIM).pack(padx=20, pady=8)
@@ -792,7 +810,9 @@ class NetPickerApp(TkinterDnD.Tk):
         self._view_buttons = {}
         self._ui_queue = queue.Queue()
         self._frameless_hwnd = None
+        self._dragging = False            # 原生拖拽防重入标志
         self._launch_handles: list = []   # 运行中的 LaunchHandle（双通道）
+        self._family_sentinel = None      # 应用族运行期哨兵（族主程序启动时开）
 
         self._build_titlebar()
         self._build_header()
@@ -816,17 +836,29 @@ class NetPickerApp(TkinterDnD.Tk):
             return
         try:
             hwnd = chrome.get_toplevel_hwnd(self)
-            chrome.apply_frameless(hwnd)
+            chrome.apply_frameless(hwnd, theme.TITLEBAR_BG)
             self._frameless_hwnd = hwnd
         except Exception:
             self._frameless_hwnd = None
 
     def _on_titlebar_press(self, event) -> None:
-        """标题栏空白处按下 → 交给系统做原生拖动（贴边分屏等）。"""
-        if self._frameless_hwnd and event.widget in (
-                self.titlebar, self._titlebar_left,
-                getattr(self, "tb_title", None), getattr(self, "tb_sub", None)):
+        """标题栏空白处按下 → 交给系统做原生拖动（贴边分屏等）。
+
+        防重入：原生移动循环会阻塞在 SendMessage 内，期间仍可能派发
+        Tk 事件；用 _dragging 标志保证同一时刻只有一次拖动，且失败时
+        静默退化为不可拖动，绝不崩溃。
+        """
+        if self._dragging or not self._frameless_hwnd:
+            return
+        if event.widget not in (self.titlebar, self._titlebar_left,
+                                getattr(self, "tb_title", None),
+                                getattr(self, "tb_sub", None)):
+            return
+        self._dragging = True
+        try:
             chrome.begin_drag_move(self._frameless_hwnd)
+        finally:
+            self._dragging = False
 
     def _on_titlebar_double(self, event) -> None:
         self._toggle_maximize()
@@ -1029,6 +1061,8 @@ class NetPickerApp(TkinterDnD.Tk):
         """启动器 / 流量监控 两视图互斥切换，监控采样只在显示时运行。"""
         if name == self.current_view:
             return
+        # 切换视图时停掉族哨兵（回到启动器且有族运行时会随下次启动重建）
+        self._stop_family_sentinel()
         if name == "monitor":
             self._ensure_monitor()
             self.launcher_view.pack_forget()
@@ -1358,7 +1392,46 @@ class NetPickerApp(TkinterDnD.Tk):
         card = self.cards.get(adapter.id)
         if card is None or not 0 <= idx < len(card.apps):
             return
-        FamilyInfoDialog(self, adapter, card.apps[idx], self.config_data)
+        member_status = {}
+        sentinel = self._family_sentinel
+        if sentinel is not None:
+            fid = storage.family_for_app(card.apps[idx])
+            if fid and sentinel.family.get("id") == fid:
+                member_status = sentinel.status
+        FamilyInfoDialog(self, adapter, card.apps[idx], self.config_data,
+                         member_status=member_status)
+
+    # ---- 应用族运行期哨兵 ----
+
+    def _start_family_sentinel(self, fam: dict, main_pid: int, main_exe: str,
+                               mode: str, adapter: Adapter) -> None:
+        """族主程序启动后开始盯防；先停掉旧哨兵（同屏只盯一族）。"""
+        self._stop_family_sentinel()
+
+        def on_alerts(alerts):
+            self._ui(lambda: self._show_family_alerts(alerts, fam, adapter))
+
+        sentinel = family_sentinel.FamilySentinel(
+            family=fam, main_pid=main_pid, main_exe=main_exe, mode=mode,
+            bound_adapter=adapter, on_alerts=on_alerts)
+        sentinel.start()
+        self._family_sentinel = sentinel
+
+    def _stop_family_sentinel(self) -> None:
+        sentinel = self._family_sentinel
+        if sentinel is not None:
+            sentinel.stop()
+            self._family_sentinel = None
+
+    def _show_family_alerts(self, alerts: list, fam: dict,
+                            adapter: Adapter) -> None:
+        """族告警 → 绑定网卡的卡片 toast（sentinel 已按 60s 去重）。"""
+        card = self.cards.get(adapter.id)
+        if card is None:
+            return
+        fam_name = fam.get("name", "")
+        for alert in alerts:
+            card.toast(f"⚠ {alert.message}（族：{fam_name}）")
 
     def on_launch(self, adapter: Adapter, app: dict,
                   card: AdapterCard, idx: int) -> None:
@@ -1419,6 +1492,11 @@ class NetPickerApp(TkinterDnD.Tk):
                         handle.mode, len(fam.get("members") or []),
                         adapter.name)
                 card.toast(text)
+                # 族运行期哨兵：盯未受保护的成员联网
+                if fam is not None:
+                    self._start_family_sentinel(fam, handle.pid,
+                                                app["exe_path"], handle.mode,
+                                                adapter)
                 threading.Thread(target=_poll, daemon=True).start()
 
             def _poll():
@@ -1439,6 +1517,7 @@ class NetPickerApp(TkinterDnD.Tk):
 
     def _on_close(self) -> None:
         self._stop_monitor()
+        self._stop_family_sentinel()
         for handle in self._launch_handles:   # 停掉所有本地代理，不留监听端口
             try:
                 handle.stop()

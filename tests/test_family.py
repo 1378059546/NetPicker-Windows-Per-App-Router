@@ -20,8 +20,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import discovery  # noqa: E402
+import family_sentinel  # noqa: E402
 import launcher  # noqa: E402
 import storage  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 
 NOTEPAD = Path(r"C:\Windows\System32\notepad.exe")
 
@@ -359,6 +361,141 @@ class FamilyConfirmLogicTest(unittest.TestCase):
         for text in (proxy, inject):
             self.assertNotIn("隔离", text)
             self.assertNotIn("保证不走", text)
+
+
+def _proc(pid, name, exe, conns=()):
+    return SimpleNamespace(pid=pid, ppid=0, name=name, exe_path=exe,
+                           conns=tuple(conns))
+
+
+def _conn(iface="以太网", raddr="1.2.3.4", laddr="192.168.1.10"):
+    return SimpleNamespace(iface_name=iface, laddr_ip=laddr, raddr_ip=raddr)
+
+
+_FAM = {
+    "id": "fam_sentinel", "name": "GameViewer",
+    "main_exe": r"d:\apps\gv.exe",
+    "members": [
+        {"match": "path", "value": r"d:\apps\gvsvc.exe",
+         "label": "GameViewerService", "confidence": "high"},
+        {"match": "service", "value": "gvsvc",
+         "label": "Windows 服务 gvsvc", "confidence": "high"},
+        {"match": "name", "value": "gv.exe", "label": "主程序本体",
+         "confidence": "high"},
+    ],
+}
+
+
+class FamilySentinelTest(unittest.TestCase):
+    """运行期哨兵：覆盖判定 / 告警产出 / 去重 / 线程健壮性（全部离线）。"""
+
+    def test_proxy_mode_covers_same_exe_alerts_other_members(self) -> None:
+        """proxy：同 exe 名子进程已覆盖；其他 exe 成员联网 → 告警。"""
+        procs = [
+            _proc(100, "gv.exe", r"d:\apps\gv.exe", [_conn()]),
+            _proc(101, "gv.exe", r"d:\apps\gv.exe", [_conn()]),   # renderer
+            _proc(200, "gvsvc.exe", r"d:\apps\gvsvc.exe", [_conn()]),
+        ]
+        alerts = family_sentinel.evaluate(
+            procs, _FAM, main_pid=100, main_exe=r"d:\apps\gv.exe",
+            mode="proxy")
+        self.assertEqual([a.pid for a in alerts], [200])
+        self.assertEqual(alerts[0].member_label, "GameViewerService")
+        self.assertEqual(alerts[0].egress_ifaces, ["以太网"])
+        self.assertEqual(
+            alerts[0].message,
+            "GameViewerService 未受绑定保护，正从 以太网 联网")
+
+    def test_inject_mode_only_main_pid_covered(self) -> None:
+        """inject：仅 main_pid 已覆盖；其他成员（含同名进程）联网 → 告警。"""
+        procs = [
+            _proc(100, "gv.exe", r"d:\apps\gv.exe", [_conn()]),
+            _proc(105, "gv.exe", r"d:\apps\gv.exe", [_conn()]),
+            _proc(200, "gvsvc.exe", r"d:\apps\gvsvc.exe", [_conn()]),
+        ]
+        alerts = family_sentinel.evaluate(
+            procs, _FAM, main_pid=100, main_exe=r"d:\apps\gv.exe",
+            mode="inject")
+        self.assertEqual(sorted(a.pid for a in alerts), [105, 200])
+
+    def test_no_external_conn_no_alert(self) -> None:
+        """未覆盖成员只有回环/未指定地址连接 → 不告警（避免噪音）。"""
+        procs = [_proc(200, "gvsvc.exe", r"d:\apps\gvsvc.exe", [
+            _conn(raddr="127.0.0.1"), _conn(raddr="0.0.0.0"),
+            _conn(raddr=""), _conn(raddr="::1"),
+        ])]
+        alerts = family_sentinel.evaluate(
+            procs, _FAM, main_pid=100, main_exe=r"d:\apps\gv.exe",
+            mode="proxy")
+        self.assertEqual(alerts, [])
+
+    def test_service_member_matched_by_process_name(self) -> None:
+        """match=service 的成员按"服务名 ⊆ 进程名"近似命中。"""
+        procs = [_proc(300, "gvsvc.exe", "", [_conn()])]   # exe 未知
+        alerts = family_sentinel.evaluate(
+            procs, _FAM, main_pid=1, main_exe=r"d:\apps\gv.exe",
+            mode="proxy")
+        self.assertEqual([a.member_label for a in alerts],
+                         ["Windows 服务 gvsvc"])
+
+    def test_dedupe_window_and_pid_reset(self) -> None:
+        """同一 (pid, member) 60 秒内只产出一次；超窗后再产出。"""
+        alert = family_sentinel.SentryAlert(
+            member_label="GameViewerService", pid=200, name="gvsvc.exe",
+            egress_ifaces=["以太网"], message="m")
+        fresh, seen = family_sentinel.dedupe([alert], now=1000.0, last_seen={})
+        self.assertEqual(len(fresh), 1)
+        fresh2, seen2 = family_sentinel.dedupe(
+            [alert], now=1030.0, last_seen=seen)
+        self.assertEqual(fresh2, [], "窗口内不得重复")
+        fresh3, _ = family_sentinel.dedupe([alert], now=1061.0, last_seen=seen2)
+        self.assertEqual(len(fresh3), 1, "超窗后应再次提醒")
+        # pid 消失 → 调用方剔除该 pid 的键后可立即再报（与哨兵剪枝语义一致）
+        alive_keys = {k: t for k, t in seen2.items() if k[0] != 200}
+        fresh4, _ = family_sentinel.dedupe([alert], now=1005.0,
+                                           last_seen=alive_keys)
+        self.assertEqual(len(fresh4), 1)
+
+    def test_sentinel_thread_stop_idempotent_and_swallows_errors(self) -> None:
+        """线程异常必须吞掉；stop() 幂等；异常不逃逸。"""
+        import time as _time
+
+        sentinel = family_sentinel.FamilySentinel(
+            family=_FAM, main_pid=1, main_exe=r"d:\apps\gv.exe", mode="inject",
+            tick=0.05, ip2iface_provider=lambda: (1 / 0 if False else {}))
+        calls = {"n": 0}
+
+        def boom():
+            calls["n"] += 1
+            raise RuntimeError("psutil exploded")
+
+        sentinel._collect = boom
+        sentinel.start()
+        deadline = _time.time() + 3
+        while _time.time() < deadline and calls["n"] < 2:
+            _time.sleep(0.05)
+        self.assertGreaterEqual(calls["n"], 2, "异常后应继续下一轮而不是退出")
+        self.assertTrue(sentinel.is_alive())
+        sentinel.stop()
+        sentinel.join(timeout=2)
+        self.assertFalse(sentinel.is_alive())
+        sentinel.stop()  # 幂等，不抛
+
+    def test_classify_status_for_dialog(self) -> None:
+        """classify：给只读族视图提供 已覆盖/未覆盖且联网/未运行 数据。"""
+        procs = [
+            _proc(100, "gv.exe", r"d:\apps\gv.exe", [_conn()]),
+            _proc(200, "gvsvc.exe", r"d:\apps\gvsvc.exe", [_conn()]),
+            _proc(201, "gvsvc.exe", r"d:\apps\gvsvc.exe", []),
+        ]
+        status = family_sentinel.classify(
+            procs, _FAM, main_pid=100, main_exe=r"d:\apps\gv.exe",
+            mode="proxy")
+        self.assertTrue(status[100]["covered"])
+        self.assertFalse(status[200]["covered"])
+        self.assertTrue(status[200]["online"])
+        self.assertFalse(status[201]["online"])
+        # 没出现的成员 → UI 层按"未运行"处理（status 里没有该条目）
 
 
 if __name__ == "__main__":
