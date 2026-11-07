@@ -73,6 +73,27 @@ class JudgeTest(unittest.TestCase):
         self.assertIs(risk, RiskLevel.WRONG_IFACE_IDLE)
         self.assertIn("管理员", note)
 
+    def test_ipv6_only_leak_explains_why_unbindable(self):
+        """绑定网卡没有全局 IPv6 时，IPv6 连接必然从默认线走。
+
+        这条提示要和"注入没生效"区分开：ForceBindIP 的 BindIP.dll 只
+        hook IPv4，IPv6 无论怎么注入都绑不住，用户该改的是网卡/前缀策略。
+        """
+        bound = adapter(name="以太网 2", ip="192.168.2.20")
+        leak = conn(lip="240e:394:3010:8131::1", iface="以太网")
+        risk, note = judge(bound, (leak,), IP_MAP, 0)
+        self.assertIs(risk, RiskLevel.WRONG_IFACE_IDLE)
+        self.assertIn("仅 IPv6", note)
+        self.assertIn("没有全局 IPv6", note)
+
+    def test_mixed_leak_keeps_traffic_warning_and_counts_ipv6(self):
+        bound = adapter(name="以太网 2", ip="192.168.2.20")
+        v4 = conn(lip="192.168.1.10", iface="以太网", out=1024, inn=1024)
+        v6 = conn(lip="240e:394:3010:8131::1", iface="以太网")
+        risk, note = judge(bound, (v4, v6), IP_MAP, 0)
+        self.assertIs(risk, RiskLevel.WRONG_IFACE_ACTIVE)
+        self.assertIn("另有 1 条 IPv6", note)
+
     def test_udp_only_is_unverified(self):
         udp = conn(proto="udp", iface="以太网", rip="", rport=0)
         risk, note = judge(adapter(), (udp,), IP_MAP, 0)

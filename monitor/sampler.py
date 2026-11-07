@@ -258,15 +258,26 @@ def judge(bound: Adapter | None, conns: tuple, ip2iface: dict,
              and not ip2iface.get(c.laddr_ip, ("", False))[1]]
 
     if wrong:
-        ifaces = sorted({c.iface_name for c in wrong})
-        detail = "、".join(ifaces)
-        if estats_mode == 0 and any(c.has_bytes for c in wrong):
+        # IPv4 / IPv6 分开统计。BindIP.dll 只 hook IPv4 的 bind/connect，
+        # IPv6 连接永远按系统路由选出口；绑定网卡没有全局 IPv6（USB 网络
+        # 共享的典型情况）时，应用的 IPv6 连接必然从默认线路走。这与
+        # "注入完全没生效" 是两件事，必须让用户一眼看出区别。
+        v6 = [c for c in wrong if ":" in c.laddr_ip]
+        v4 = [c for c in wrong if ":" not in c.laddr_ip]
+        ifaces = "、".join(sorted({c.iface_name for c in wrong}))
+        if not v4:
+            return (RiskLevel.WRONG_IFACE_IDLE,
+                    f"仅 IPv6 连接走了 {ifaces}（绑定的是 {bound.name}）；"
+                    f"该网卡没有全局 IPv6，注入只能绑 IPv4")
+        tail = f"；另有 {len(v6)} 条 IPv6 连接无法绑定" if v6 else ""
+        if estats_mode == 0 and any(c.has_bytes for c in v4):
             return (RiskLevel.WRONG_IFACE_ACTIVE,
-                    f"流量正从 {detail} 发出（绑定的是 {bound.name}），"
-                    f"建议关闭该应用后重新启动")
+                    f"流量正从 {ifaces} 发出（绑定的是 {bound.name}），"
+                    f"建议关闭该应用后重新启动{tail}")
         extra = "" if estats_mode == 0 else "，且无管理员权限无法确认是否有流量"
         return (RiskLevel.WRONG_IFACE_IDLE,
-                f"存在来自 {detail} 的连接（绑定的是 {bound.name}）{extra}")
+                f"存在来自 {ifaces} 的连接（绑定的是 {bound.name}）"
+                f"{extra}{tail}")
 
     if not bound.ip:
         return RiskLevel.CANT_VERIFY_NO_IP, "绑定网卡当前没有 IPv4，无法验证"
