@@ -1172,24 +1172,30 @@ class RouteDetectionPerformanceTest(unittest.TestCase):
 
     判定结果本身看不出闸门是否还在（8 条验收不变式在无闸门时也全绿），
     所以这里钉两条：
-    - test_route_detection_on_ordinary_exe_is_fast：宽松耗时阈值（50ms），
-      抓「闸门 + os.scandir 一起被退回 sorted(iterdir())」这种整体回退
-      （实测退回后 49.9–56.6ms，正常 1.5–5.7ms）；
+    - test_route_detection_on_ordinary_exe_is_fast：宽松耗时阈值（30ms），
+      抓「把 os.scandir 退回 sorted(parent.iterdir())」这类整体性能回退；
     - test_non_chromium_exe_never_scans_parent_dir：确定性护栏，直接断言
       非 Chromium 名字根本不触发 os.scandir —— 耗时阈值分不出「只删闸门」
       （保留 scandir 时仅 5.0–8.8ms），这条可以。
     """
 
     def test_route_detection_on_ordinary_exe_is_fast(self):
+        """普通 exe 判通道耗时护栏（30ms）。
+
+        守的是「把 os.scandir 退回 sorted(parent.iterdir())」这类整体性能回退
+        （实测会到 49.9–56.6ms，30ms 阈值下确定性变红）。它**不**负责发现
+        「只删掉名字闸门」——那种退化耗时仍有 5–9ms，由
+        test_non_chromium_exe_never_scans_parent_dir 的 scandir spy 断言负责。
+        """
         target = Path(r"C:\Windows\System32\notepad.exe")
         if not target.is_file():
             self.skipTest("notepad.exe 不存在，跳过耗时护栏")
         start = time.perf_counter()
         launcher.detect_route_mode(str(target))
         elapsed = (time.perf_counter() - start) * 1000
-        self.assertLess(elapsed, 50.0,
+        self.assertLess(elapsed, 30.0,
                         f"普通 exe 判通道耗时 {elapsed:.1f}ms，"
-                        "疑似目录扫描闸门失效")
+                        "疑似退化回 sorted(parent.iterdir()) 的目录扫描")
 
     def test_non_chromium_exe_never_scans_parent_dir(self):
         """notepad 不在浏览器名单 → 连 os.scandir 都不该调（闸门锁定）。"""
