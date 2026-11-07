@@ -106,13 +106,19 @@ def normalize_config_paths(config: dict) -> int:
 
     老配置里可能存着 …\\Application\\<版本号>\\msedge.exe（用户从任务管理器
     「打开文件所在位置」拿到的路径）：这类路径会被判成注入通道，实际流量
-    不走绑定网卡。这里统一换成启动存根，只改路径字段：
+    不走绑定网卡。这里统一换成启动存根：
 
-    - 各网卡下的应用条目：``exe_path``（``name`` 保持原样）；
-    - 应用族 ``__families``：``main_exe`` 与 ``match == "path"`` 成员的
-      ``value``。族必须一起改：主程序现在以存根路径启动，族的 ``main_exe``
-      若还指着版本目录，族哨兵判「成员是否受保护」时两边对不上。
-      ``match`` 是 name/prefix/cmdline/service 的一律不动（那不是路径）。
+    - 各网卡下的应用条目：``exe_path`` 直接替换（``name`` 保持原样）；
+    - 应用族 ``__families`` 的 ``main_exe``：直接替换。它只是族主程序的
+      标记，不参与成员匹配（family_sentinel._is_covered 比的是
+      ``os.path.basename(main_exe)`` 与进程名），所以替换只影响配置自洽，
+      不改变任何覆盖判定；
+    - 应用族里 ``match == "path"`` 的成员：**保留旧成员，追加一条存根成员**
+      （match/label/confidence/source 沿用旧成员）。不能用替换——仍有辅助
+      进程是从版本目录启动的（如 msedge_proxy.exe 在安装根和版本目录各有一
+      份），替换后该成员匹配不上，classify() 会静默跳过、少盯一个进程。
+      追加前按 (match, value 小写) 去重，保证幂等。
+    - ``match`` 是 name/prefix/cmdline/service 的一律不动（那不是路径）。
 
     幂等：对已迁移的配置再调一次返回 0；纯 dict 操作，不读写文件；
     结构损坏（非 dict/list、缺字段、非字符串）一律跳过，不抛异常。
@@ -153,6 +159,13 @@ def normalize_config_paths(config: dict) -> int:
             members = fam.get("members")
             if not isinstance(members, list):
                 continue
+            # 已有 (match, value) 集合：追加前查重，第二次调用不再重复追加
+            seen = set()
+            for member in members:
+                if isinstance(member, dict):
+                    seen.add((str(member.get("match", "path")).lower(),
+                              str(member.get("value", "")).lower()))
+            additions = []
             for member in members:
                 if not isinstance(member, dict):
                     continue
@@ -160,9 +173,17 @@ def normalize_config_paths(config: dict) -> int:
                 if member.get("match", "path") != "path":
                     continue
                 fixed = _fixed(member.get("value"))
-                if fixed is not None:
-                    member["value"] = fixed
-                    changed += 1
+                if fixed is None:
+                    continue
+                dedupe_key = ("path", fixed.lower())
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                extra = dict(member)
+                extra["value"] = fixed
+                additions.append(extra)
+                changed += 1
+            members.extend(additions)
     return changed
 
 

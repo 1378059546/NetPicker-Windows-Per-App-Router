@@ -1066,7 +1066,7 @@ class ConfigPathMigrationTest(unittest.TestCase):
     # ---- 应用族（__families）必须跟着一起迁移 ----
 
     def test_migration_updates_family_main_exe(self):
-        """族主程序也得换成存根，否则哨兵比对的两边路径不一致。"""
+        """族主程序标记换成存根（不参与成员匹配，只求配置自洽）。"""
         exe = edge_version_exe()
         if exe is None:
             self.skipTest("本机没有 Edge，跳过真机路径用例")
@@ -1089,13 +1089,14 @@ class ConfigPathMigrationTest(unittest.TestCase):
                          snapshot)
 
     def test_migration_updates_family_path_members_only(self):
-        """只改 match == "path" 的成员 value，其余 match 一律不动。"""
+        """path 成员是「保留旧的 + 追加存根」，其余 match 一律不动。"""
         exe = edge_version_exe()
         if exe is None:
             self.skipTest("本机没有 Edge，跳过真机路径用例")
         raw = str(exe)
         members = [
-            {"match": "path", "value": raw, "confidence": "high"},
+            {"match": "path", "value": raw, "confidence": "high",
+             "label": "msedge", "source": "user"},
             {"match": "name", "value": raw, "confidence": "high"},
             {"match": "prefix", "value": raw, "confidence": "medium"},
             {"match": "service", "value": raw, "confidence": "medium"},
@@ -1106,13 +1107,37 @@ class ConfigPathMigrationTest(unittest.TestCase):
                       "members": members},
         }}
         changed = storage.normalize_config_paths(cfg)
-        self.assertEqual(changed, 1, "只有 match=path 的那一个成员该被改")
-        self.assertEqual(str(Path(members[0]["value"])).lower(),
+        self.assertEqual(changed, 1, "只为那条 match=path 追加一个成员")
+        self.assertEqual(len(members), 6, "members 应增长 1 条，而不是替换")
+        # 旧成员保留（仍从版本目录启动的辅助进程要能被盯住）
+        self.assertEqual(members[0]["value"], raw, "旧 path 成员不得被替换")
+        extra = members[-1]
+        self.assertEqual(extra["match"], "path")
+        self.assertEqual(str(Path(extra["value"])).lower(),
                          str(EDGE_STUB_EXE).lower())
-        for member in members[1:]:
+        self.assertEqual(extra["label"], "msedge", "沿用旧成员的 label")
+        self.assertEqual(extra["confidence"], "high")
+        self.assertEqual(extra["source"], "user")
+        for member in members[1:5]:
             self.assertEqual(member["value"], raw,
                              f"match={member['match']} 不是路径，不该被改写")
+        # 幂等：第二次不重复追加
+        snapshot = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
         self.assertEqual(storage.normalize_config_paths(cfg), 0)
+        self.assertEqual(len(members), 6, "不得重复追加")
+        self.assertEqual(json.dumps(cfg, ensure_ascii=False, sort_keys=True),
+                         snapshot)
+
+    def test_migration_skips_path_member_already_stub(self):
+        """path 成员已经是存根 → 规范化后不变，不追加。"""
+        stub = str(EDGE_STUB_EXE)
+        members = [{"match": "path", "value": stub.lower(),
+                    "confidence": "high"}]
+        cfg = {storage.FAMILIES_KEY: {
+            "fam_1": {"id": "fam_1", "main_exe": stub.lower(),
+                      "members": members}}}
+        self.assertEqual(storage.normalize_config_paths(cfg), 0)
+        self.assertEqual(len(members), 1)
 
     def test_migration_tolerates_broken_families(self):
         """__families 结构损坏时不抛异常，其余部分照常迁移。"""
