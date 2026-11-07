@@ -1035,6 +1035,83 @@ class ConfigPathMigrationTest(unittest.TestCase):
                          str(NOTEPAD_EXE))
         self.assertEqual(storage.normalize_config_paths(None), 0)
 
+    # ---- 应用族（__families）必须跟着一起迁移 ----
+
+    def test_migration_updates_family_main_exe(self):
+        """族主程序也得换成存根，否则哨兵比对的两边路径不一致。"""
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        raw = str(exe)
+        cfg = self._config(raw)
+        cfg[storage.FAMILIES_KEY] = {
+            "fam_d8332c33": {"id": "fam_d8332c33", "schema": 1,
+                             "name": "msedge", "main_exe": raw},
+        }
+        changed = storage.normalize_config_paths(cfg)
+        self.assertEqual(changed, 2, "应用条目 1 + 族主程序 1")
+        fam = cfg[storage.FAMILIES_KEY]["fam_d8332c33"]
+        self.assertEqual(str(Path(fam["main_exe"])).lower(),
+                         str(EDGE_STUB_EXE).lower())
+        self.assertEqual(fam["name"], "msedge", "族名不应被动")
+        # 幂等
+        snapshot = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
+        self.assertEqual(storage.normalize_config_paths(cfg), 0)
+        self.assertEqual(json.dumps(cfg, ensure_ascii=False, sort_keys=True),
+                         snapshot)
+
+    def test_migration_updates_family_path_members_only(self):
+        """只改 match == "path" 的成员 value，其余 match 一律不动。"""
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        raw = str(exe)
+        members = [
+            {"match": "path", "value": raw, "confidence": "high"},
+            {"match": "name", "value": raw, "confidence": "high"},
+            {"match": "prefix", "value": raw, "confidence": "medium"},
+            {"match": "service", "value": raw, "confidence": "medium"},
+            {"match": "cmdline", "value": raw, "confidence": "low"},
+        ]
+        cfg = {storage.FAMILIES_KEY: {
+            "fam_1": {"id": "fam_1", "main_exe": str(NOTEPAD_EXE),
+                      "members": members},
+        }}
+        changed = storage.normalize_config_paths(cfg)
+        self.assertEqual(changed, 1, "只有 match=path 的那一个成员该被改")
+        self.assertEqual(str(Path(members[0]["value"])).lower(),
+                         str(EDGE_STUB_EXE).lower())
+        for member in members[1:]:
+            self.assertEqual(member["value"], raw,
+                             f"match={member['match']} 不是路径，不该被改写")
+        self.assertEqual(storage.normalize_config_paths(cfg), 0)
+
+    def test_migration_tolerates_broken_families(self):
+        """__families 结构损坏时不抛异常，其余部分照常迁移。"""
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        raw = str(exe)
+        cfg = self._config(raw)
+        cfg[storage.FAMILIES_KEY] = ["not-a-dict"]        # 整体类型错
+        self.assertEqual(storage.normalize_config_paths(cfg), 1,
+                         "只有应用条目被改，族整体跳过")
+        self.assertEqual(str(Path(cfg["{GUID-A}"][0]["exe_path"])).lower(),
+                         str(EDGE_STUB_EXE).lower())
+
+        cfg[storage.FAMILIES_KEY] = {
+            "fam_none": None,                             # 族值类型错
+            "fam_bad_members": {"main_exe": 123,          # main_exe 非字符串
+                                "members": "not-a-list"},  # members 类型错
+            "fam_odd": {"main_exe": "",                   # 空串
+                        "members": [None, "x", 5,
+                                    {"match": "path", "value": 6},
+                                    {"match": "path", "value": ""}]},
+        }
+        self.assertEqual(storage.normalize_config_paths(cfg), 0,
+                         "坏结构一律跳过，应用条目此时已迁移过")
+
+
 
 if __name__ == "__main__":
     unittest.main()

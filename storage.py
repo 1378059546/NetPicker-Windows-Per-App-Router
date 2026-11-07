@@ -102,18 +102,32 @@ def set_apps(config: dict, adapter_id: str, adapter_name: str, apps: list) -> No
 # ---- 启动入口路径迁移 ------------------------------------------------
 
 def normalize_config_paths(config: dict) -> int:
-    """把所有绑定条目的 exe_path 还原成启动存根，返回改动条数。
+    """把配置里指到版本目录的启动路径还原成启动存根，返回改动条数。
 
     老配置里可能存着 …\\Application\\<版本号>\\msedge.exe（用户从任务管理器
     「打开文件所在位置」拿到的路径）：这类路径会被判成注入通道，实际流量
-    不走绑定网卡。这里统一换成启动存根，只改 exe_path，name 保持原样。
+    不走绑定网卡。这里统一换成启动存根，只改路径字段：
 
-    幂等：对已迁移的配置再调一次返回 0；纯 dict 操作，不读写文件。
+    - 各网卡下的应用条目：``exe_path``（``name`` 保持原样）；
+    - 应用族 ``__families``：``main_exe`` 与 ``match == "path"`` 成员的
+      ``value``。族必须一起改：主程序现在以存根路径启动，族的 ``main_exe``
+      若还指着版本目录，族哨兵判「成员是否受保护」时两边对不上。
+      ``match`` 是 name/prefix/cmdline/service 的一律不动（那不是路径）。
+
+    幂等：对已迁移的配置再调一次返回 0；纯 dict 操作，不读写文件；
+    结构损坏（非 dict/list、缺字段、非字符串）一律跳过，不抛异常。
     """
     if not isinstance(config, dict):
         return 0
     # 延迟导入：storage 是底层模块，launcher 会拉起 psutil/subprocess
     from launcher import normalize_exe_path
+
+    def _fixed(value):
+        """规范化单个路径字段；未改变或不可处理时返回 None。"""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        fixed = normalize_exe_path(value)
+        return fixed if fixed and fixed != value else None
 
     changed = 0
     for key, apps in config.items():
@@ -122,13 +136,33 @@ def normalize_config_paths(config: dict) -> int:
         for app in apps:
             if not isinstance(app, dict):
                 continue
-            raw = app.get("exe_path")
-            if not isinstance(raw, str) or not raw.strip():
-                continue
-            fixed = normalize_exe_path(raw)
-            if fixed and fixed != raw:
+            fixed = _fixed(app.get("exe_path"))
+            if fixed is not None:
                 app["exe_path"] = fixed
                 changed += 1
+
+    families = config.get(FAMILIES_KEY)
+    if isinstance(families, dict):
+        for fam in families.values():
+            if not isinstance(fam, dict):
+                continue
+            fixed = _fixed(fam.get("main_exe"))
+            if fixed is not None:
+                fam["main_exe"] = fixed
+                changed += 1
+            members = fam.get("members")
+            if not isinstance(members, list):
+                continue
+            for member in members:
+                if not isinstance(member, dict):
+                    continue
+                # 缺省 match 与 storage 成员 schema 一致，按 "path" 处理
+                if member.get("match", "path") != "path":
+                    continue
+                fixed = _fixed(member.get("value"))
+                if fixed is not None:
+                    member["value"] = fixed
+                    changed += 1
     return changed
 
 
