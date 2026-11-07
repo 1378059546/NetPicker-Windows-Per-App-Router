@@ -985,6 +985,34 @@ class ChromiumLayoutEvidenceTest(unittest.TestCase):
         mode, reason = launcher.explain_route_mode(exe)
         self.assertEqual(mode, "inject", f"{exe} -> {mode}（{reason}）")
 
+    def test_portable_chromium_without_version_dir_is_proxy(self):
+        """绿色版：exe 与 chrome_elf.dll 同目录、没有版本号子目录 → 仍 proxy。
+
+        降耗闸门只挡「扫子目录」这一步，同目录标记不受影响。
+        """
+        exe = self._touch("portable", "chrome.exe")
+        self._touch("portable", "chrome_elf.dll")
+        self._assert_proxy(exe)
+        self.assertEqual(launcher.normalize_exe_path(str(exe)), str(exe),
+                         "绿色版没有外层存根，路径必须原样返回")
+
+    def test_non_chromium_name_skips_version_subdir_scan(self):
+        """非 Chromium 名字不再扫子目录：邻居有版本目录也不改变判定。
+
+        System32 这类大目录有 5000+ 条目，扫一遍几十毫秒；普通 exe 不可能
+        挂在版本号布局下，所以按名字先挡掉。
+        """
+        exe = self._touch("notbrowser", "tool.exe")
+        self._touch("notbrowser", "1.2.3.4", "icudtl.dat")
+        self._touch("notbrowser", "1.2.3.4", "msedge_elf.dll")
+        mode, reason = launcher.explain_route_mode(exe)
+        self.assertEqual(mode, "inject", f"{exe} -> {mode}（{reason}）")
+        self.assertFalse(launcher._may_have_version_subdirs("tool.exe"))
+        for name in ("msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe",
+                     "opera.exe", "msedge_proxy.exe", "msedgewebview2.exe"):
+            self.assertTrue(launcher._may_have_version_subdirs(name),
+                            f"{name} 应放行去扫版本号子目录")
+
 
 class ConfigPathMigrationTest(unittest.TestCase):
     """storage.normalize_config_paths：老配置的版本目录路径一次性迁移。"""

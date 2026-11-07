@@ -379,6 +379,24 @@ def _is_stub_with_elf(directory: Path, exe_name: str) -> bool:
 
 # ---- 双通道：Chromium 判定与代理启动 ------------------------------------
 
+def _may_have_version_subdirs(exe_name: str) -> bool:
+    """该 exe 名是否可能挂在「安装根\\<版本号>\\」布局下，需要去扫子目录。
+
+    Chromium 系浏览器把真正的程序放进版本号子目录，安装根只留同名存根；
+    它们的助手程序（msedge_proxy.exe、msedgewebview2.exe 这类 msedge* ）
+    同样住在那套布局里。其他程序不可能，而它们的父目录常常是系统大目录
+    （System32 有 5000+ 条目），扫一遍要几十毫秒——这条路径会被 UI 线程的
+    通道提示调用，所以先按名字放行。
+    """
+    name = (exe_name or "").lower()
+    if not name.endswith(".exe"):
+        return False
+    if name in CHROMIUM_EXE_NAMES:
+        return True
+    # msedge_proxy.exe / msedgewebview2.exe 这类助手程序也住在那套布局里
+    return name.startswith("msedge")
+
+
 def _chromium_evidence(target: Path) -> str | None:
     """返回"这是 Chromium 系"的依据（用户可读）；查不到返回 None。
 
@@ -388,8 +406,8 @@ def _chromium_evidence(target: Path) -> str | None:
     2. exe 同目录的 icudtl.dat，**仅当该目录名是版本号**时采信——Edge/Chrome
        的版本目录里都有它，而 System32 那个同名文件不该把普通程序带偏；
     3. 父目录是版本号（用户从版本目录拖进来的 exe）→ 看祖父目录的同目录标记；
-       父目录不是版本号（Application\\msedge.exe 这种存根）→ 扫父目录下版本号
-       命名的子目录。
+       父目录不是版本号（Application\\msedge.exe 这种存根）→ 按名字放行后扫
+       父目录下版本号命名的子目录（os.scandir，命中即返回，不排序）。
     """
     parent = target.parent
     try:
@@ -407,12 +425,23 @@ def _chromium_evidence(target: Path) -> str | None:
                 if (upper / marker).is_file():
                     return f"版本目录上一级 {marker}"
             return None
-        for sub in sorted(parent.iterdir()):
-            if not sub.is_dir() or not _VERSION_DIR_RE.match(sub.name):
-                continue
-            for marker in CHROMIUM_EXE_DIR_MARKERS + ("icudtl.dat",):
-                if (sub / marker).is_file():
-                    return f"检测到 Chromium 特征文件 {sub.name}/{marker}"
+        # 只有 Chromium 系的名字才值得扫子目录：普通程序的父目录可能是
+        # 几千条目的大目录，而它们不可能挂在版本号布局下。
+        if not _may_have_version_subdirs(target.name):
+            return None
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                if not _VERSION_DIR_RE.match(entry.name):
+                    continue
+                for marker in CHROMIUM_EXE_DIR_MARKERS + ("icudtl.dat",):
+                    if os.path.isfile(os.path.join(entry.path, marker)):
+                        return (f"检测到 Chromium 特征文件 "
+                                f"{entry.name}/{marker}")
     except OSError:
         return None
     return None
