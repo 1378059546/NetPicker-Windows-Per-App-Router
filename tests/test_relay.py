@@ -238,8 +238,9 @@ class LaunchProxiedTest(unittest.TestCase):
             self.assertIn("--no-first-run", joined)
             self.assertIn("--no-default-browser-check", joined)
             self.assertIn("--new-window", joined)
-            expected = tmp_root / "notepad"
-            self.assertEqual(Path(handle.profile), expected)
+            self.assertTrue(str(handle.profile).startswith(str(tmp_root)))
+            self.assertRegex(Path(handle.profile).name,
+                             r"^notepad-[0-9a-f]{8}$")
             self.assertTrue(Path(handle.profile).is_dir(), "profile 目录应已创建")
             self.assertTrue(handle.profile_created, "首次启动应标记为新建")
             self.assertEqual(handle.app_exe, str(self.NOTEPAD))
@@ -275,17 +276,19 @@ class LaunchProxiedTest(unittest.TestCase):
         finally:
             handle.stop()
 
-    def test_profile_dir_naming_uses_iface_prefix(self):
-        """profile_dir_for：<stem>-<iface 前 8 位>，非法字符被规整。"""
+    def test_profile_dir_is_per_app_not_per_iface(self):
+        """profile_dir_for：<stem 规整化>-<路径 sha1 前 8 位>，按应用固定。"""
         tmp_root = Path(tempfile.mkdtemp(prefix="np_profiles_"))
         self._track(lambda: shutil.rmtree(tmp_root, ignore_errors=True))
         with mock.patch.object(launcher, "PROFILE_ROOT", tmp_root):
-            path = launcher.profile_dir_for(
-                r"D:\Apps\My Browser.exe", "{3A7F1C2E-9B4D-4E5F}")
-            self.assertEqual(path.name, "my-browser-3a7f1c2e")
-            self.assertTrue(path.is_dir())
+            path = launcher.profile_dir_for(r"D:\Apps\My Browser.exe")
+            self.assertTrue(path.is_dir(), "目录应被真实创建")
+            self.assertRegex(path.name, r"^my-browser-[0-9a-f]{8}$")
+            # 同一 exe（哪怕换了网卡）目录不变；不同 exe 目录不同
             self.assertEqual(launcher.profile_dir_for(
-                r"D:\Apps\My Browser.exe").name, "my-browser")
+                r"D:\Apps\My Browser.exe"), path)
+            other = launcher.profile_dir_for(r"D:\Apps\Other.exe")
+            self.assertNotEqual(other, path)
 
     def test_relay_map_tracks_live_port(self):
         """relay_map：启动后含该端口，handle.stop() 后立即移除。"""
@@ -327,58 +330,88 @@ class LaunchProxiedTest(unittest.TestCase):
         fake_relay.stop.assert_called()
 
     def test_duplicate_proxy_launch_rejected(self):
-        """同一 exe 已有存活代理实例 → 第二次启动被拒绝（relay 登记表）。"""
-        self._track(launcher.stop_all)
-        alive = mock.Mock()
-        alive.pid = 5555
-        alive.poll.return_value = None     # 存活
-        alive.wait.return_value = 0
-        alive.mode = "proxy"
-        alive.exe_path = str(self.NOTEPAD).lower()
-        alive.stop = mock.Mock()
-        launcher.register_handle(alive)
-
-        with mock.patch.object(launcher, "find_active", return_value=alive), \
+        """同一配置目录已有存活实例 → AlreadyRunning，且不起 relay/Popen。"""
+        with mock.patch.object(launcher, "profile_instances",
+                               return_value=[1234]), \
+                mock.patch.object(launcher, "SocksRelay") as fake_relay, \
                 mock.patch.object(launcher.subprocess, "Popen") as fake_popen:
-            with self.assertRaises(launcher.LauncherError) as ctx:
-                launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD),
-                                        [], verify=False)
+            with self.assertRaises(launcher.AlreadyRunning) as ctx:
+                launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD), [])
             fake_popen.assert_not_called()
-        self.assertIn("已有受管的代理实例", str(ctx.exception))
+            fake_relay.assert_not_called()
+        self.assertIn("已在运行", str(ctx.exception))
+        self.assertIn("1234", str(ctx.exception))
 
-    def test_launch_rejects_when_verify_fails(self):
-        """自检不通过 → 停 relay、杀进程树、抛 LauncherError（不静默放行）。"""
+    def test_profile_instances_filters_browser_role(self):
+        """profile_instances：只认带该 --user-data-dir 的 browser 角色。"""
+        root = Path(r"C:\Users\x\AppData\Local\NetPicker\profiles\msedge-ab12cd34")
+        rows = [
+            {"pid": 1, "cmdline": ["msedge.exe",
+                                   f"--user-data-dir={root}"]},
+            {"pid": 2, "cmdline": ["msedge.exe", f"--user-data-dir={root}",
+                                   "--type=renderer"]},
+            {"pid": 3, "cmdline": ["msedge.exe",
+                                   "--user-data-dir=C:\\other"]},
+        ]
+        procs = [mock.Mock(info=row) for row in rows]
+        with mock.patch.object(launcher.psutil, "process_iter",
+                               return_value=procs):
+            self.assertEqual(launcher.profile_instances(root), [1])
+
+    def test_live_pids_merges_profile_and_launcher_process(self):
+        """live_pids：目录里的 browser + 启动进程去重合并。"""
+        proc = mock.Mock()
+        proc.pid = 4321
+        proc.poll.return_value = None
+        handle = launcher.LaunchHandle(mode="proxy", proc=proc,
+                                       profile_dir=Path(r"C:\p"))
+        with mock.patch.object(launcher, "profile_instances",
+                               return_value=[111, 4321]):
+            self.assertEqual(handle.live_pids(), [111, 4321])
+        proc.poll.return_value = 0
+        with mock.patch.object(launcher, "profile_instances",
+                               return_value=[]):
+            self.assertEqual(handle.live_pids(), [])
+
+    def test_verify_failure_cleans_up_and_unregisters(self):
+        """自检失败：关 relay、kill_tree 一次、relay_map 无残留、verified=False。"""
         proc = mock.Mock()
         proc.pid = 8888
-        proc.poll.return_value = None
-        with mock.patch.object(launcher.subprocess, "Popen",
-                               return_value=proc), \
-                mock.patch.object(launcher, "_verify_launch",
-                                  return_value=(False, "参数未生效")), \
-                mock.patch.object(launcher, "kill_tree") as fake_kill, \
-                mock.patch.object(launcher, "register_handle") as fake_reg:
-            with self.assertRaises(launcher.LauncherError) as ctx:
-                launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD), [],
-                                        verify=True)
+        proc.poll.return_value = None          # 进程还活着，但命令行没有代理参数
+        handle = launcher.LaunchHandle(mode="proxy", proc=proc,
+                                       relay=mock.Mock(), port=17998)
+        launcher._RELAY_REGISTRY[17998] = ("x.exe", "127.0.0.1")
+        try:
+            with mock.patch.object(launcher, "_proxy_applied",
+                                   return_value=False), \
+                    mock.patch.object(launcher, "kill_tree") as fake_kill:
+                ok = launcher._verify_handle(handle, timeout=0.3,
+                                             interval=0.05)
+            self.assertFalse(ok)
+            self.assertFalse(handle.verified)
+            self.assertIn("没有我们下发的代理参数", handle.verify_reason)
             fake_kill.assert_called_once_with(8888)
-            fake_reg.assert_not_called()
-        self.assertIn("参数未生效", str(ctx.exception))
-        self.assertEqual(launcher.relay_map().get(proc.port or -1), None,
-                         "自检失败不得在 relay_map 里留登记")
+            handle.relay.stop.assert_called()
+            self.assertNotIn(17998, launcher.relay_map())
+        finally:
+            launcher._RELAY_REGISTRY.pop(17998, None)
 
-    def test_verify_launch_detects_stub_exit(self):
+    def test_verify_handle_detects_stub_exit(self):
         """自检：Popen 进程提前退出（单实例 stub）→ 判定失败。"""
         proc = mock.Mock()
         proc.pid = 6666
         proc.poll.return_value = 0
         handle = launcher.LaunchHandle(mode="proxy", proc=proc,
                                        relay=mock.Mock(), port=17999)
-        ok, reason = launcher._verify_launch(handle, timeout=0.5)
+        with mock.patch.object(launcher, "kill_tree") as fake_kill:
+            ok = launcher._verify_handle(handle, timeout=0.5, interval=0.05)
         self.assertFalse(ok)
-        self.assertIn("提前退出", reason)
+        self.assertFalse(handle.verified)
+        self.assertIn("提前退出", handle.verify_reason)
+        fake_kill.assert_called_once_with(6666)
 
-    def test_verify_launch_ok_when_tree_has_proxy(self):
-        """自检：进程树里存在带本 relay 端口的 proxy 参数 → 通过。"""
+    def test_verify_handle_ok_when_tree_has_proxy(self):
+        """自检：进程树里存在带本 relay 端口的 proxy 参数 → verified=True。"""
         proc = mock.Mock()
         proc.pid = 7777
         proc.poll.return_value = None
@@ -391,8 +424,29 @@ class LaunchProxiedTest(unittest.TestCase):
         fake_root.children.return_value = []
         with mock.patch.object(launcher.psutil, "Process",
                                return_value=fake_root):
-            ok, reason = launcher._verify_launch(handle, timeout=0.5)
-        self.assertTrue(ok, reason)
+            ok = launcher._verify_handle(handle, timeout=0.5, interval=0.05)
+        self.assertTrue(ok, handle.verify_reason)
+        self.assertTrue(handle.verified)
+        self.assertEqual(handle.verify_reason, "")
+
+    def test_verify_runs_in_background_by_default(self):
+        """launch_proxied 默认不阻塞：只起后台探测线程，不等待结论。"""
+        proc = mock.Mock()
+        proc.pid = 9999
+        proc.poll.return_value = None
+        tmp_root = Path(tempfile.mkdtemp(prefix="np_profiles_"))
+        self._track(lambda: shutil.rmtree(tmp_root, ignore_errors=True))
+        with mock.patch.object(launcher, "PROFILE_ROOT", tmp_root), \
+                mock.patch.object(launcher.subprocess, "Popen",
+                                  return_value=proc), \
+                mock.patch.object(launcher, "_start_verify") as fake_start, \
+                mock.patch.object(launcher, "register_handle"):
+            handle = launcher.launch_proxied("127.0.0.1", str(self.NOTEPAD), [])
+        try:
+            fake_start.assert_called_once_with(handle)
+            self.assertFalse(handle.verified, "调用方返回时探测尚未出结论")
+        finally:
+            handle.stop()
 
     def test_kill_tree_returns_zero_when_process_missing(self):
         """kill_tree：psutil 拿不到进程 → 返回 0，且不调用任何外部命令。"""

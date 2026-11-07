@@ -21,9 +21,9 @@ import storage
 import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
 from icons import get_app_icon
-from launcher import (ASSETS_DIR, LaunchHandle, LauncherError,
-                      detect_route_mode, explain_route_mode, launch_bound,
-                      launch_proxied, resolve_shortcut)
+from launcher import (ASSETS_DIR, AlreadyRunning, LaunchHandle,
+                      LauncherError, detect_route_mode, explain_route_mode,
+                      launch_bound, launch_proxied, resolve_shortcut)
 from relay import EgressUnavailable
 
 APP_EXTS = (".exe", ".lnk")
@@ -1469,8 +1469,7 @@ class NetPickerApp(TkinterDnD.Tk):
                 if mode == "proxy":
                     handle = launch_proxied(
                         ip, app["exe_path"], app.get("args", []),
-                        workdir=app.get("workdir") or None,
-                        iface_id=adapter.id)
+                        workdir=app.get("workdir") or None)
                 else:
                     proc = launch_bound(
                         ip, app["exe_path"], app.get("args", []),
@@ -1478,6 +1477,10 @@ class NetPickerApp(TkinterDnD.Tk):
                     handle = LaunchHandle(mode="inject", proc=proc,
                                           app_exe=str(app["exe_path"]),
                                           source_ip=ip)
+            except AlreadyRunning as exc:
+                msg = str(exc)
+                self._ui(lambda: card.toast(msg, ok=False))
+                return
             except EgressUnavailable as exc:
                 err = str(exc)
                 self._ui(lambda: card.toast(
@@ -1524,7 +1527,7 @@ class NetPickerApp(TkinterDnD.Tk):
                 pass
             card.set_running(idx, False)
             if handle.mode == "proxy":
-                card.toast("进程已立即退出，代理参数未生效（可能被已在运行的"
+                card.toast("浏览器进程已提前退出，代理参数未生效（可能被已在运行的"
                            "实例接管）；请关闭该应用后重试", ok=False)
             else:
                 card.toast("进程已立即退出，未能确认启动成功；请重试",
@@ -1532,6 +1535,26 @@ class NetPickerApp(TkinterDnD.Tk):
             return
         if handle.mode == "proxy":
             self._announce_launch(handle, card, idx, adapter, app)
+            # 命令行探测在 3 秒窗口后才有结论：成功了什么都不做，失败了纠错
+            self.after(1600, lambda: self._verify_verified(handle, card, idx))
+
+    def _verify_verified(self, handle, card, idx: int) -> None:
+        """3.1 秒后看命令行探测结论：没有代理参数就撤回「已启动」。"""
+        if not self.winfo_exists() or handle not in self._launch_handles:
+            return
+        if handle.mode != "proxy" or handle.verified or not handle.verify_reason:
+            return
+        reason = handle.verify_reason
+        try:
+            handle.stop()
+        except Exception:
+            pass
+        try:
+            self._launch_handles.remove(handle)
+        except ValueError:
+            pass
+        card.set_running(idx, False)
+        card.toast(reason, ok=False)
 
     def _announce_launch(self, handle, card, idx: int, adapter: Adapter,
                          app: dict) -> None:
@@ -1559,13 +1582,15 @@ class NetPickerApp(TkinterDnD.Tk):
                          args=(handle, card, idx), daemon=True).start()
 
     def _poll_handle(self, handle, card, idx: int) -> None:
-        while handle.alive():
+        """进程树还有活口就不算退出（独立 profile 下可能自拉起新主进程）。"""
+        while handle in self._launch_handles:
+            if handle.proc.poll() is not None and not handle.live_pids():
+                break
             time.sleep(2)
-        # 进程退出（watchdog 已 relay.stop()），从持有列表移除
         try:
             self._launch_handles.remove(handle)
         except ValueError:
-            pass
+            return                    # 已被自检/结束进程树移除，别重复翻状态
         self._ui(lambda: card.set_running(idx, False))
 
     # ---- 退出 ----

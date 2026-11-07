@@ -1215,3 +1215,24 @@ class LaunchVerifyTest(unittest.TestCase):
         self.assertIn("请关闭该应用后重试", msg)
         handle.stop.assert_called_once()
         self.assertNotIn(handle, host._launch_handles, "失败句柄应从持有列表移除")
+
+    def test_verified_failure_withdraws_running_state(self) -> None:
+        """命令行探测失败（进程在但没代理参数）→ 撤回绿点并给出原因。"""
+        handle = mock.Mock()
+        handle.mode = "proxy"
+        handle.verified = False
+        handle.verify_reason = ("进程在运行，但命令行里没有我们下发的代理参数"
+                                "——可能被已有实例接管")
+        handle.stop = mock.Mock()
+        host = _VerifyHost([handle])
+        card = _FakeCard()
+        card.running.add(0)
+
+        self.app_mod.NetPickerApp._verify_verified(host, handle, card, 0)
+
+        self.assertNotIn(0, card.running)
+        msg, ok = card.toasts[-1]
+        self.assertFalse(ok)
+        self.assertIn("没有我们下发的代理参数", msg)
+        handle.stop.assert_called_once()
+        self.assertNotIn(handle, host._launch_handles)
