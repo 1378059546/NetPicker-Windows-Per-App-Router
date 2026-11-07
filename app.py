@@ -7,12 +7,14 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 import chrome
+import discovery
 import storage
 import theme
 from adapters import Adapter, current_ip_for, enumerate_adapters
@@ -23,6 +25,64 @@ from launcher import (ASSETS_DIR, LaunchHandle, LauncherError,
 from relay import EgressUnavailable
 
 APP_EXTS = (".exe", ".lnk")
+
+# ---- 应用族展示辅助 ----
+
+# 成员来源 → 用户能看懂的说法
+SOURCE_TEXT = {
+    "user": "主程序",
+    "same_dir": "同目录",
+    "version_info": "同目录 · 同一发布者",
+    "service": "Windows 服务",
+}
+# 通道预判 → 徽标颜色（verify=WebView2 内嵌，需黄色警示）
+CHANNEL_COLORS = {
+    "proxy": "#3ddc84",
+    "inject": "#7aa9ff",
+    "verify": "#ffd54f",
+}
+CHANNEL_TEXT = {"proxy": "代理", "inject": "注入", "verify": "需验证"}
+CONFIDENCE_TEXT = {"high": "可靠", "medium": "较可靠", "low": "待确认"}
+
+
+def family_candidates(result) -> list:
+    """主程序之外的候选成员（发现结果中 source=user 的是主程序登记）。"""
+    return [m for m in result.members if getattr(m, "source", "") != "user"]
+
+
+def default_family_selection(candidates: list) -> list:
+    """默认勾选：high/medium 勾选，low 不勾。"""
+    return [getattr(m, "confidence", "low") in ("high", "medium")
+            for m in candidates]
+
+
+def save_family_selection(config: dict, app_entry: dict, result,
+                          checked: list) -> tuple | None:
+    """按勾选结果创建应用族：写 __families + 主程序条目挂 family 键。
+
+    只动主程序条目本身；一个都没勾（=仅绑定主程序）返回 None 不建族。
+    返回 (fid, 成员数)。
+    """
+    candidates = family_candidates(result)
+    selected = [m for m, ok in zip(candidates, checked) if ok]
+    if not selected:
+        return None
+    family = {
+        "main_exe": result.main_exe,
+        "members": [m.to_schema() for m in selected],
+    }
+    fid = storage.save_family(config, family)
+    app_entry[storage.FAMILY_KEY] = fid
+    return fid, len(selected)
+
+
+def family_toast_suffix(mode: str, member_count: int,
+                        adapter_name: str) -> str:
+    """启动成功后按主程序通道生成族覆盖摘要（第二行）。"""
+    if mode == "proxy":
+        return f"族覆盖：{member_count} 个成员随主程序走代理（全树覆盖）"
+    return (f"族覆盖：仅主程序本身；其余成员不会自动走 {adapter_name}，"
+            "联网时会告警")
 
 
 def parse_dnd_files(raw: str) -> list:
@@ -76,6 +136,192 @@ class Tooltip:
             fg=theme.TEXT, font=theme.FONT_TINY, bd=1, relief="solid",
             padx=6, pady=4, wraplength=400,
         ).pack()
+
+
+class FamilyConfirmDialog(tk.Toplevel):
+    """族确认卡：后台发现完成后弹出的模态勾选框（深色主题，约 520px 宽）。"""
+
+    def __init__(self, host, adapter, app_entry, result, on_confirm):
+        super().__init__(host)
+        self.configure(bg=theme.BG)
+        chrome.apply_dialog_chrome(self)   # 深色标题栏 + 圆角（静默降级）
+        self.title("发现应用族")
+        self.transient(host)
+        self.resizable(False, False)
+        self._on_confirm = on_confirm
+        candidates = family_candidates(result)
+        self._candidates = candidates
+        self._flags = default_family_selection(candidates)
+        self._vars = [tk.BooleanVar(value=f) for f in self._flags]
+        for var in self._vars:
+            var.trace_add("write", lambda *_: self._update_count())
+
+        main_stem = Path(result.main_exe or app_entry.get("exe_path", "")).stem \
+            or app_entry.get("name", "?")
+        head = tk.Frame(self, bg=theme.CARD_BG)
+        head.pack(fill="x", padx=20, pady=(16, 8))
+        try:
+            head_icon = tk.Label(head, image=get_app_icon(
+                result.main_exe, 32, master=self),
+                                 bg=theme.CARD_BG)
+            head_icon.pack(side="left", padx=(0, 10))
+        except Exception:
+            pass
+        tk.Label(head, text=f"{main_stem} 可能还包含这些一起工作的程序",
+                 font=theme.FONT_NAME, bg=theme.CARD_BG,
+                 fg=theme.TEXT, anchor="w", justify="left").pack(anchor="w")
+        tk.Label(head, text=f"绑定「{adapter.name}」时，勾选的程序会尽量走"
+                 "同一条线路。", font=theme.FONT_SUB, bg=theme.CARD_BG,
+                 fg=theme.TEXT_DIM, anchor="w", justify="left").pack(anchor="w")
+
+        body = tk.Frame(self, bg=theme.CARD_BG)
+        body.pack(fill="both", expand=True, padx=20, pady=4)
+        hi = [i for i, m in enumerate(candidates)
+              if m.confidence in ("high", "medium")]
+        lo = [i for i, m in enumerate(candidates)
+              if m.confidence not in ("high", "medium")]
+        for i in hi:
+            self._member_row(body, i)
+        if lo:
+            self._more_btn = tk.Label(
+                body, text=f"▸ 其他候选 ({len(lo)})", font=theme.FONT_SUB,
+                bg=theme.CARD_BG, fg=theme.ACCENT, cursor="hand2")
+            self._more_btn.pack(anchor="w", pady=(4, 2))
+            self._more_frame = tk.Frame(body, bg=theme.CARD_BG)
+            for i in lo:
+                self._member_row(self._more_frame, i)
+            self._more_open = False
+            self._more_btn.bind(
+                "<Button-1>", lambda e: self._toggle_more())
+
+        btns = tk.Frame(self, bg=theme.CARD_BG)
+        btns.pack(fill="x", padx=20, pady=(8, 16))
+        self._save_btn = tk.Button(
+            btns, text="", font=theme.FONT_BTN, bd=0, cursor="hand2",
+            bg=theme.ACCENT, fg="#0f1115", padx=14, pady=6,
+            command=self._save)
+        self._save_btn.pack(side="right")
+        tk.Button(
+            btns, text="仅绑定主程序", font=theme.FONT_BTN, bd=0,
+            cursor="hand2", bg="#2a3140", fg=theme.TEXT, padx=14, pady=6,
+            command=self.destroy).pack(side="right", padx=(0, 8))
+        tk.Button(
+            btns, text="取消", font=theme.FONT_BTN, bd=0, cursor="hand2",
+            bg="#2a3140", fg=theme.TEXT_DIM, padx=14, pady=6,
+            command=self.destroy).pack(side="right", padx=(0, 8))
+        self._update_count()
+        self.grab_set()
+
+    def _toggle_more(self) -> None:
+        self._more_open = not self._more_open
+        if self._more_open:
+            self._more_frame.pack(fill="x", pady=(0, 2))
+            self._more_btn.configure(text=f"▾ 其他候选 "
+                                         f"({len(self._more_frame.winfo_children())})")
+        else:
+            self._more_frame.pack_forget()
+            self._more_btn.configure(text=f"▸ 其他候选 "
+                                         f"({len(self._more_frame.winfo_children())})")
+
+    def _member_row(self, parent, i: int) -> None:
+        m = self._candidates[i]
+        var = self._vars[i]
+        row = tk.Frame(parent, bg=theme.CARD_BG)
+        row.pack(fill="x", pady=2)
+        cb = tk.Checkbutton(row, variable=var, bg=theme.CARD_BG,
+                            fg=theme.TEXT, selectcolor="#2a3140",
+                            activebackground=theme.CARD_BG,
+                            highlightthickness=0, bd=0)
+        cb.pack(side="left", anchor="n", pady=(6, 0))
+        try:
+            icon_src = m.value if m.match == "path" else m.label
+            icon = tk.Label(row, image=get_app_icon(icon_src, 28, master=self),
+                            bg=theme.CARD_BG)
+            icon.pack(side="left", padx=(0, 8))
+        except Exception:
+            pass
+
+        info = tk.Frame(row, bg=theme.CARD_BG)
+        info.pack(side="left", fill="x", expand=True)
+        tk.Label(info, text=m.label, font=theme.FONT_BTN, bg=theme.CARD_BG,
+                 fg=theme.TEXT, anchor="w").pack(anchor="w")
+        basis = SOURCE_TEXT.get(m.source, m.source)
+        if m.channel == "verify":
+            basis += "；需验证：代理参数可能不作用于其网络进程"
+        elif m.channel_reason:
+            basis += f"；{m.channel_reason}"
+        tk.Label(info, text=f"依据：{basis}", font=theme.FONT_TINY,
+                 bg=theme.CARD_BG, fg=theme.TEXT_DIM, anchor="w",
+                 justify="left").pack(anchor="w")
+
+        color = CHANNEL_COLORS.get(m.channel, "#7aa9ff")
+        badge = f"[{CHANNEL_TEXT.get(m.channel, m.channel)}]"
+        tk.Label(row, text=badge, font=theme.FONT_BADGE, bg=theme.CARD_BG,
+                 fg=color).pack(side="right", anchor="n", pady=(8, 0))
+        # 点文字也能切换勾选
+        for w in (info, ):
+            w.bind("<Button-1>",
+                   lambda e, v=var: v.set(not v.get()))
+
+    def _update_count(self) -> None:
+        n = sum(1 for v in self._vars if v.get())
+        self._save_btn.configure(text=f"保存并绑定 ({n})")
+
+    def _save(self) -> None:
+        checked = [v.get() for v in self._vars]
+        self.destroy()
+        self._on_confirm(checked)
+
+
+class FamilyInfoDialog(tk.Toplevel):
+    """只读族视图：成员 label / 来源 / 通道 / 置信度 + 覆盖语义说明。"""
+
+    def __init__(self, master, adapter, app_entry, config: dict):
+        super().__init__(master)
+        self.configure(bg=theme.BG)
+        chrome.apply_dialog_chrome(self)   # 深色标题栏 + 圆角（静默降级）
+        self.title("应用族")
+        self.transient(master)
+        self.resizable(False, False)
+
+        fid = storage.family_for_app(app_entry)
+        fam = storage.load_families(config).get(fid) or {}
+        members = fam.get("members") or []
+        name = fam.get("name", "族")
+        tk.Label(self, text=f"应用族：{name}（{len(members)} 个成员）",
+                 font=theme.FONT_NAME, bg=theme.CARD_BG,
+                 fg=theme.TEXT).pack(anchor="w", padx=20, pady=(16, 8))
+
+        route = storage.get_route(app_entry)
+        main_mode = route if route in ("inject", "proxy") \
+            else detect_route_mode(app_entry.get("exe_path", ""))
+        for m in members:
+            r = m.get("route")
+            ch = r if r in ("inject", "proxy") else main_mode
+            ch_color = CHANNEL_COLORS.get(ch, "#7aa9ff")
+            source = SOURCE_TEXT.get(m.get("source"), m.get("source", ""))
+            conf = CONFIDENCE_TEXT.get(m.get("confidence"), "待确认")
+            row = tk.Frame(self, bg=theme.CARD_BG)
+            row.pack(fill="x", padx=20, pady=2)
+            tk.Label(row, text=m.get("label", "?"), font=theme.FONT_BTN,
+                     bg=theme.CARD_BG, fg=theme.TEXT, width=22,
+                     anchor="w").pack(side="left")
+            tk.Label(row, text=source, font=theme.FONT_TINY, bg=theme.CARD_BG,
+                     fg=theme.TEXT_DIM, width=16, anchor="w").pack(side="left")
+            tk.Label(row, text=CHANNEL_TEXT.get(ch, ch), font=theme.FONT_BADGE,
+                     bg=theme.CARD_BG, fg=ch_color,
+                     width=6, anchor="w").pack(side="left")
+            tk.Label(row, text=conf, font=theme.FONT_TINY, bg=theme.CARD_BG,
+                     fg=theme.TEXT_FAINT, anchor="e").pack(side="right")
+        if not members:
+            tk.Label(self, text="（族内暂无其他成员）", font=theme.FONT_SUB,
+                     bg=theme.CARD_BG, fg=theme.TEXT_DIM).pack(padx=20, pady=8)
+
+        note = ("这些程序会随主程序一起走同一条线路。" if main_mode == "proxy"
+                else "仅主程序本身受绑定保护，其余成员联网时会告警。")
+        tk.Label(self, text=note, font=theme.FONT_TINY, bg=theme.CARD_BG,
+                 fg=theme.TEXT_DIM, wraplength=480, justify="left"
+                 ).pack(anchor="w", padx=20, pady=(10, 16))
 
 
 class SlimScrollbar(tk.Canvas):
@@ -338,7 +584,7 @@ class AdapterCard(tk.Canvas):
             cy = theme.GRID_Y0 + row * theme.CELL_H
             tags = ("app", f"app{i}")
 
-            photo = get_app_icon(app["exe_path"], 40)
+            photo = get_app_icon(app["exe_path"], 40, master=self)
             self.create_image(cx, cy + 24, image=photo, tags=tags)
 
             name = app.get("name", "?")
@@ -356,12 +602,25 @@ class AdapterCard(tk.Canvas):
             route = storage.get_route(app)
             badge_bg, badge_fg = theme.ROUTE_BADGE.get(
                 route, theme.ROUTE_BADGE["auto"])
-            round_rect(self, cx - 24, cy + 64, cx + 24, cy + 80, 8,
-                       fill=badge_bg, outline="", tags=("route_badge",
-                                                        f"route{i}"))
-            self.create_text(cx, cy + 72, text=theme.ROUTE_LABEL[route],
-                             font=theme.FONT_BADGE, fill=badge_fg,
-                             tags=("route_badge", f"route{i}"))
+            # 族视图行：族：{族名} +N（点击弹只读成员列表）
+            fam = self._family_of(app)
+            if fam is not None:
+                self._draw_family_tag(cx, cy, fam, i)
+                # 族行占用左侧，徽标右移，避免重叠
+                round_rect(self, cx + 18, cy + 64, cx + 44, cy + 80, 8,
+                           fill=badge_bg, outline="", tags=("route_badge",
+                                                            f"route{i}"))
+                self.create_text(cx + 31, cy + 72,
+                                 text=theme.ROUTE_LABEL[route],
+                                 font=theme.FONT_BADGE, fill=badge_fg,
+                                 tags=("route_badge", f"route{i}"))
+            else:
+                round_rect(self, cx - 24, cy + 64, cx + 24, cy + 80, 8,
+                           fill=badge_bg, outline="", tags=("route_badge",
+                                                            f"route{i}"))
+                self.create_text(cx, cy + 72, text=theme.ROUTE_LABEL[route],
+                                 font=theme.FONT_BADGE, fill=badge_fg,
+                                 tags=("route_badge", f"route{i}"))
 
             self.tag_bind(f"app{i}", "<Button-1>",
                           lambda e, idx=i: self._launch(idx))
@@ -377,6 +636,10 @@ class AdapterCard(tk.Canvas):
                           lambda e, idx=i: self._schedule_route_tooltip(idx))
             self.tag_bind(f"route{i}", "<Leave>",
                           lambda e: self._cancel_tooltip())
+            if fam is not None:
+                self.tag_bind(f"family{i}", "<Button-1>",
+                              lambda e, idx=i: self.host.on_show_family(
+                                  self.adapter, idx))
 
     # ---- 应用交互 ----
 
@@ -472,6 +735,34 @@ class AdapterCard(tk.Canvas):
     def _show_route_tooltip(self, idx: int) -> None:
         self._tooltip_job = None
         self._tooltip = Tooltip(self, self.route_tooltip_text(idx))
+
+    # ---- 族视图行 ----
+
+    def _family_of(self, app: dict) -> dict | None:
+        """应用条目所属族（读宿主 config）；无族或宿主无配置返回 None。"""
+        fid = storage.family_for_app(app)
+        if not fid:
+            return None
+        config = getattr(self.host, "config_data", None)
+        return storage.load_families(config).get(fid)
+
+    def _draw_family_tag(self, cx: int, cy: int, fam: dict, i: int) -> None:
+        """名称下左侧画「族：{族名} +N」小字（点击弹只读族视图）。"""
+        fname = str(fam.get("name") or "族")
+        plus = len(fam.get("members") or [])
+        suffix = f" +{plus}" if plus else ""
+        font = tkfont.Font(font=theme.FONT_TINY)
+        text = f"族：{fname}{suffix}"
+        # 可用宽度约 58px（cx-46..cx+12），超宽按字符截断加省略号
+        max_w = 58
+        while len(fname) > 1 and font.measure(
+                f"族：{fname}…{suffix}") > max_w:
+            fname = fname[:-1]
+        text = f"族：{fname}…{suffix}" if len(fname) < len(
+            fam.get("name") or "") else f"族：{fname}{suffix}"
+        self.create_text(cx - 46, cy + 72, text=text, anchor="w",
+                         font=theme.FONT_TINY, fill="#7aa9ff",
+                         tags=("family_tag", f"family{i}"))
 
 
 class NetPickerApp(TkinterDnD.Tk):
@@ -919,6 +1210,7 @@ class NetPickerApp(TkinterDnD.Tk):
             return
         apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
         added = 0
+        added_entries = []
         for raw in paths:
             path = Path(raw.strip('"'))
             ext = path.suffix.lower()
@@ -940,8 +1232,10 @@ class NetPickerApp(TkinterDnD.Tk):
             if any(a["exe_path"].lower() == exe_path.lower() for a in apps):
                 card.toast(f"已存在：{name}", ok=False)
                 continue
-            apps.append({"name": name, "exe_path": exe_path,
-                         "args": app_args, "workdir": workdir})
+            entry = {"name": name, "exe_path": exe_path,
+                     "args": app_args, "workdir": workdir}
+            apps.append(entry)
+            added_entries.append(entry)
             added += 1
         if added:
             storage.set_apps(self.config_data, adapter.id, adapter.name, apps)
@@ -949,6 +1243,9 @@ class NetPickerApp(TkinterDnD.Tk):
             card.reload(storage.get_apps(self.config_data, adapter.id,
                                          adapter.name))
             card.toast(f"已添加 {added} 个应用到 {adapter.name}")
+            # 后台发现应用族（PowerShell 扫描不卡 UI），完成后弹确认卡
+            for entry in added_entries:
+                self._queue_family_discovery(adapter, entry)
 
     def on_remove(self, adapter: Adapter, idx: int) -> None:
         card = self.cards.get(adapter.id)
@@ -998,6 +1295,70 @@ class NetPickerApp(TkinterDnD.Tk):
         if route == "proxy" and detect_route_mode(app["exe_path"]) != "proxy":
             msg += "；该应用可能不认代理参数，若无法上网请改回注入"
         card.toast(msg)
+
+    # ---- 应用族：后台发现 → 确认卡 → 保存 ----
+
+    def _queue_family_discovery(self, adapter: Adapter, app_entry: dict) -> None:
+        """登记完成后后台跑静态发现；PowerShell 扫描不卡 UI。
+
+        已有族或条目已失效时跳过；主窗口销毁后结果直接丢弃。
+        """
+        if storage.family_for_app(app_entry):
+            return
+        exe = app_entry.get("exe_path") or ""
+        if not exe:
+            return
+
+        def worker():
+            result = discovery.discover_family(exe)
+            self._ui(lambda: self._on_family_discovered(
+                adapter, app_entry, result))
+
+        threading.Thread(target=worker, daemon=True,
+                         name="family-discover").start()
+
+    def _on_family_discovered(self, adapter: Adapter, app_entry: dict,
+                              result) -> None:
+        """发现完成回调（主线程）：窗口已销毁则丢弃；无候选不打扰。"""
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        # 条目可能已被用户移除
+        apps = storage.get_apps(self.config_data, adapter.id, adapter.name)
+        exe_lower = (app_entry.get("exe_path") or "").lower()
+        if not any((a.get("exe_path") or "").lower() == exe_lower
+                   for a in apps):
+            return
+        if not family_candidates(result):
+            return  # 单进程应用：不弹卡，行为与之前一致
+        FamilyConfirmDialog(self, adapter, app_entry, result,
+                            lambda checked: self.confirm_family(
+                                adapter, app_entry, result, checked))
+
+    def confirm_family(self, adapter: Adapter, app_entry: dict,
+                       result, checked: list) -> None:
+        """确认卡「保存并绑定」：建族 + 主程序挂 family 键 + 刷新 + toast。"""
+        saved = save_family_selection(self.config_data, app_entry, result,
+                                      checked)
+        if saved is None:
+            return
+        fid, count = saved
+        storage.save_config(self.config_data)
+        self._reload_cards()
+        name = storage.load_families(self.config_data).get(fid, {}).get(
+            "name", "")
+        card = self.cards.get(adapter.id)
+        if card is not None:
+            card.toast(f"已创建应用族：{name}（{count} 个成员）")
+
+    def on_show_family(self, adapter: Adapter, idx: int) -> None:
+        """点击卡片「族：X +N」小字 → 只读族成员列表。"""
+        card = self.cards.get(adapter.id)
+        if card is None or not 0 <= idx < len(card.apps):
+            return
+        FamilyInfoDialog(self, adapter, card.apps[idx], self.config_data)
 
     def on_launch(self, adapter: Adapter, app: dict,
                   card: AdapterCard, idx: int) -> None:
@@ -1049,6 +1410,14 @@ class NetPickerApp(TkinterDnD.Tk):
                 text = f"已通过 {channel} 启动（出口 {adapter.name}）"
                 if handle.note:
                     text += f"——{handle.note}"
+                # 有族的主程序：追加覆盖摘要（按主程序通道语义）
+                fid = storage.family_for_app(app)
+                fam = storage.load_families(self.config_data).get(fid) \
+                    if fid else None
+                if fam is not None:
+                    text += "\n" + family_toast_suffix(
+                        handle.mode, len(fam.get("members") or []),
+                        adapter.name)
                 card.toast(text)
                 threading.Thread(target=_poll, daemon=True).start()
 

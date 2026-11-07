@@ -101,10 +101,25 @@ def apply_frameless(hwnd: int) -> None:
     user32.SetWindowPos(
         wintypes.HWND(hwnd), None, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
-    # 深色标题栏：避免移除 caption 后顶部残留白条
+    apply_dialog_chrome_hwnd(hwnd)
+
+
+def apply_dialog_chrome_hwnd(hwnd: int) -> None:
+    """保留系统标题栏的窗口套用深色标题栏 + DWM 圆角。
+
+    供模态弹窗（Toplevel）使用：标题栏变深色、系统 ✕ 变浅色，与主窗口
+    一体。老系统无这些 DWM 属性时静默降级（保持默认亮色标题栏）。
+    """
     _dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1)
-    # DWM 圆角（Win11），老系统无此属性时静默忽略
     _dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMCP_ROUND)
+
+
+def apply_dialog_chrome(widget) -> None:
+    """按 tk 控件定位顶层 HWND 并套用深色标题栏（失败静默降级）。"""
+    try:
+        apply_dialog_chrome_hwnd(get_toplevel_hwnd(widget))
+    except Exception:
+        pass
 
 
 def begin_drag_move(hwnd: int) -> None:
@@ -116,13 +131,19 @@ def begin_drag_move(hwnd: int) -> None:
 
 
 def capture_window(hwnd: int, path: str | Path) -> bool:
-    """PrintWindow 抓取窗口内容存为 PNG（通过 GDI 写 BMP 再转 PNG）。"""
+    """PrintWindow 抓取整窗内容存为 PNG（通过 GDI 写 BMP 再转 PNG）。
+
+    注意：PrintWindow(PW_RENDERFULLCONTENT) 会把非客户区（标题栏/边框）
+    一起渲染进位图，因此必须按 GetWindowRect 的整窗尺寸取图，否则内容
+    会被标题栏高度整体下移、底部被裁掉。
+    """
     import struct
 
     rect = wintypes.RECT()
-    if not user32.GetClientRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+    if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
         return False
-    w, h = rect.right - rect.left, rect.bottom - rect.top
+    w = rect.right - rect.left
+    h = rect.bottom - rect.top
     if w <= 0 or h <= 0:
         return False
 

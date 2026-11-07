@@ -18,9 +18,19 @@ _ICON_CACHE = {}  # (exe路径小写, 尺寸) -> ImageTk.PhotoImage
 _PALETTE = ["#4f8cff", "#2fae6d", "#d9832f", "#8b5cf6", "#e05260", "#2aa8a8"]
 
 
-def get_app_icon(exe_path: str, size: int = 40):
-    """获取应用的 Tk PhotoImage（带缓存）；提取失败返回首字母色块。"""
-    key = (str(exe_path).lower(), size)
+def get_app_icon(exe_path: str, size: int = 40, master=None):
+    """获取应用的 Tk PhotoImage（带缓存）；提取失败返回首字母色块。
+
+    master：发起调用的控件。PhotoImage 属于创建它的 Tk 解释器，缓存
+    必须按解释器区分，否则同一进程内多个 Tk root 会取到已失效的图像。
+    """
+    interp = None
+    if master is not None:
+        try:
+            interp = str(master.tk)
+        except Exception:
+            interp = None
+    key = (str(exe_path).lower(), size, interp)
     if key in _ICON_CACHE:
         return _ICON_CACHE[key]
 
@@ -33,7 +43,7 @@ def get_app_icon(exe_path: str, size: int = 40):
     if img is None:
         img = _letter_avatar(Path(exe_path).stem or "?", size)
 
-    photo = ImageTk.PhotoImage(img)
+    photo = ImageTk.PhotoImage(img, master=master)
     _ICON_CACHE[key] = photo
     return photo
 

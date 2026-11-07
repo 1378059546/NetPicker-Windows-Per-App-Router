@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+import tkinter as tk
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -688,12 +689,18 @@ class _FakeCard:
 
 
 class _FakeHost:
-    """仅供 app._add_paths/_on_remove 使用的宿主替身，不创建 Tk 窗口。"""
+    """仅供 app._add_paths/_on_remove/_add_paths 族发现使用的宿主替身。"""
 
     def __init__(self, adapter, config: dict) -> None:
         self.config_data = config
         self.card = _FakeCard()
         self.cards = {adapter.id: self.card}
+        self.family_discoveries: list = []
+
+    def _queue_family_discovery(self, adapter, app_entry) -> None:
+        """记录族发现触发（不真正发现，避免测试里拉 PowerShell）。"""
+        self.family_discoveries.append(
+            {"adapter_id": adapter.id, "exe_path": app_entry.get("exe_path")})
 
 
 class AddPathsRobustnessTest(unittest.TestCase):
@@ -1011,6 +1018,149 @@ class RouteSwitchConfigTest(unittest.TestCase):
         self._switch(9, "proxy")  # 不抛异常，配置不变
         self.assertEqual(self.host.config_data, self.config)
         self.assertFalse(self._cfg_path.exists(), "越界操作不得落盘")
+
+
+class FamilyDiscoveryRaceTest(unittest.TestCase):
+    """发现完成时主窗口已销毁 → 回调必须静默丢弃，不抛异常。"""
+
+    def test_callback_after_destroy_is_safe(self) -> None:
+        import discovery
+        import app as app_mod
+
+        application = app_mod.NetPickerApp()
+        application.update()
+        application.destroy()
+        application.update()  # 已销毁后再驱动一次事件循环
+
+        adapter = adapters.Adapter(id="{G-RACE}", name="竞态网卡",
+                                   description="", ip="10.1.1.6",
+                                   status="Up", kind="wired")
+        entry = {"name": "x", "exe_path": str(PY_EXE), "args": []}
+        result = discovery.DiscoveryResult(main_exe=str(PY_EXE), members=[
+            discovery.Member(match="path", value=str(PY_EXE).lower(),
+                             label="x 主程序", source="user",
+                             confidence="high"),
+            discovery.Member(match="path", value=str(PY_EXE).lower() + ".x",
+                             label="x 服务", source="same_dir",
+                             confidence="high"),
+        ])
+        # 不应抛异常（窗口已销毁，结果丢弃）
+        application._on_family_discovered(adapter, entry, result)
+
+
+class FamilyUiTest(unittest.TestCase):
+    """族视图行与确认卡的 UI 层断言。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import app
+        import discovery
+        from tkinterdnd2 import TkinterDnD
+
+        cls.app_mod = app
+        cls.discovery = discovery
+        cls.root = TkinterDnD.Tk()
+        cls.root.withdraw()
+        cls.adapter = adapters.Adapter(id="{G-FAMUI}", name="族网卡",
+                                       description="", ip="10.1.1.7",
+                                       status="Up", kind="wired")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.root.destroy()
+
+    @staticmethod
+    def _texts(card, pattern: str) -> list:
+        return [card.itemcget(item, "text")
+                for item in card.find_withtag(pattern)
+                if card.type(item) == "text"]
+
+    def _host(self, config: dict):
+        class Host:
+            pass
+
+        host = Host()
+        host.config_data = config
+        host.cards = {}
+        return host
+
+    def test_family_line_rendered_for_family_app_only(self) -> None:
+        exe = str(PY_EXE)
+        fam = {"id": "fam_x", "name": "GameViewer",
+               "members": [{"match": "path", "value": "d:/a/svc.exe",
+                            "label": "svc"}]}
+        config = {"__families": {"fam_x": fam}}
+        card = self.app_mod.AdapterCard(self.root, self.adapter, [
+            {"name": "A", "exe_path": exe, "args": [], "family": "fam_x"},
+            {"name": "B", "exe_path": exe, "args": []},
+        ], host=self._host(config))
+        family_texts = self._texts(card, "family_tag")
+        self.assertEqual(len(family_texts), 1, "只有带 family 键的条目渲染族行")
+        text = family_texts[0]
+        self.assertTrue(text.startswith("族："), text)
+        self.assertTrue(text.endswith("+1"), text)
+        # 名称放不下时按字符截断加省略号（如 族：Gam… +1），不允许信息丢失到无省略号
+        self.assertIn("…" if "GameViewer" not in text else "GameViewer", text)
+        # 绑定了点击事件（只读族视图入口）
+        self.assertIsNotNone(card.tag_bind("family0", "<Button-1>"))
+
+    def test_confirm_dialog_defaults_and_count(self) -> None:
+        result = self.discovery.DiscoveryResult(main_exe=str(PY_EXE), members=[
+            self.discovery.Member(match="path", value=str(PY_EXE).lower(),
+                                  label="x 主程序", source="user",
+                                  confidence="high"),
+            self.discovery.Member(match="path", value=str(PY_EXE).lower(),
+                                  label="svc", source="version_info",
+                                  confidence="medium"),
+            self.discovery.Member(match="service", value="svc",
+                                  label="Windows 服务 svc", source="service",
+                                  confidence="high"),
+            self.discovery.Member(match="path", value="d:/x/uninstall.exe",
+                                  label="Uninstall", source="same_dir",
+                                  confidence="low"),
+        ])
+        confirmed: list = []
+        dialog = self.app_mod.FamilyConfirmDialog(
+            self.root, self.adapter, {"name": "x", "exe_path": str(PY_EXE)},
+            result, lambda flags: confirmed.append(list(flags)))
+        self.root.update()
+        # 默认勾选：候选里 high/medium 勾、low 不勾（计数不含主程序）
+        self.assertEqual(dialog._save_btn.cget("text"), "保存并绑定 (2)")
+        dialog._vars[1].set(False)
+        self.root.update()
+        self.assertEqual(dialog._save_btn.cget("text"), "保存并绑定 (1)")
+        dialog._save()
+        self.root.update()
+        self.assertEqual(confirmed, [[True, False, False]],
+                         "保存应回传与候选顺序一致的勾选标志")
+        self.assertFalse(dialog.winfo_exists())
+
+    def test_family_info_dialog_covers_semantics(self) -> None:
+        exe = str(PY_EXE)
+        fam = {"id": "fam_y", "name": "GV", "members": [
+            {"match": "path", "value": "d:/a/svc.exe", "label": "svc",
+             "source": "version_info", "confidence": "high"}]}
+        entry = {"name": "GV", "exe_path": exe, "args": [],
+                 "family": "fam_y"}
+        host = self._host({"__families": {"fam_y": fam}})
+        dialog = self.app_mod.FamilyInfoDialog(
+            self.root, self.adapter, entry, host.config_data)
+        self.root.update()
+
+        labels: list = []
+
+        def _collect(widget) -> None:
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Label):
+                    labels.append(str(child.cget("text")))
+                _collect(child)
+
+        _collect(dialog)
+        all_text = "\n".join(labels)
+        self.assertIn("应用族：GV", all_text)
+        self.assertIn("同目录 · 同一发布者", all_text, "来源列应为人话")
+        self.assertIn("可靠", all_text, "置信度列应为人话")
+        dialog.destroy()
 
 
 if __name__ == "__main__":

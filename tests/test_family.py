@@ -270,5 +270,96 @@ class DiscoveryTest(unittest.TestCase):
         self.assertNotIn("channel", schema, "展示字段不写入 schema")
 
 
+class FamilyConfirmLogicTest(unittest.TestCase):
+    """app.py 族确认卡逻辑：默认勾选、落盘范围、toast 摘要。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import app
+        cls.app = app
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="netpicker_famui_"))
+        self._cfg_path = self.tmp / "config.json"
+        self._patcher = mock.patch.multiple(
+            storage, CONFIG_DIR=self.tmp, CONFIG_PATH=self._cfg_path)
+        self._patcher.start()
+        self.result = discovery.DiscoveryResult(
+            main_exe=r"d:\apps\GameViewer\gv.exe", members=[
+                discovery.Member(match="path",
+                                 value=r"d:\apps\gameviewer\gv.exe",
+                                 label="gv 主程序", source="user",
+                                 confidence="high"),
+                discovery.Member(match="path",
+                                 value=r"d:\apps\gameviewer\gvsvc.exe",
+                                 label="gvsvc", source="version_info",
+                                 confidence="medium"),
+                discovery.Member(match="service", value="gvsvc",
+                                 label="Windows 服务 gvsvc", source="service",
+                                 confidence="high"),
+                discovery.Member(match="path",
+                                 value=r"d:\apps\gameviewer\uninstall.exe",
+                                 label="Uninstall", source="same_dir",
+                                 confidence="low"),
+            ])
+        self.config = {
+            "{G-A}": [{"name": "gv", "exe_path": r"d:\apps\GameViewer\gv.exe",
+                       "args": []}],
+            "{G-B}": [{"name": "other", "exe_path": str(NOTEPAD),
+                       "args": []}],
+        }
+        self.main_entry = self.config["{G-A}"][0]
+
+    def tearDown(self):
+        self._patcher.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_default_selection_high_medium_checked_low_not(self) -> None:
+        candidates = self.app.family_candidates(self.result)
+        self.assertEqual([m.label for m in candidates],
+                         ["gvsvc", "Windows 服务 gvsvc", "Uninstall"],
+                         "候选不含主程序登记")
+        flags = self.app.default_family_selection(candidates)
+        self.assertEqual(flags, [True, True, False])
+
+    def test_save_writes_families_and_family_key_only_target(self) -> None:
+        flags = [True, True, False]
+        fid, count = self.app.save_family_selection(
+            self.config, self.main_entry, self.result, flags)
+        storage.save_config(self.config)
+
+        self.assertEqual(count, 2)
+        on_disk = json.loads(self._cfg_path.read_text(encoding="utf-8"))
+        self.assertIn("__families", on_disk, "落盘必须出现 __families")
+        fam = on_disk["__families"][fid]
+        self.assertEqual(fam["main_exe"], r"d:\apps\gameviewer\gv.exe")
+        self.assertEqual(len(fam["members"]), 2, "只保存勾选的候选")
+        self.assertEqual(fam["members"][0]["label"], "gvsvc")
+        self.assertNotIn("channel", fam["members"][0], "展示字段不入库")
+        # 主程序条目挂 family 键，其他条目不受影响
+        self.assertEqual(on_disk["{G-A}"][0].get("family"), fid)
+        self.assertNotIn("family", on_disk["{G-B}"][0])
+
+    def test_no_selection_means_no_family(self) -> None:
+        saved = self.app.save_family_selection(
+            self.config, self.main_entry, self.result, [False, False, False])
+        self.assertIsNone(saved)
+        self.assertNotIn("__families", self.config)
+        self.assertNotIn("family", self.main_entry)
+
+    def test_toast_suffix_by_main_channel(self) -> None:
+        proxy = self.app.family_toast_suffix("proxy", 2, "以太网")
+        self.assertIn("2 个成员随主程序走代理", proxy)
+        self.assertIn("全树覆盖", proxy)
+        inject = self.app.family_toast_suffix("inject", 2, "以太网 2")
+        self.assertIn("仅主程序本身", inject)
+        self.assertIn("以太网 2", inject)
+        self.assertIn("告警", inject)
+        # 禁止绝对化表述
+        for text in (proxy, inject):
+            self.assertNotIn("隔离", text)
+            self.assertNotIn("保证不走", text)
+
+
 if __name__ == "__main__":
     unittest.main()
