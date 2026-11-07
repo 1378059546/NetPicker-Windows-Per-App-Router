@@ -42,20 +42,16 @@ FORCEBIND32 = ASSETS_DIR / "ForceBindIP.exe"
 FORCEBIND64 = ASSETS_DIR / "ForceBindIP64.exe"
 
 # 代理通道强制独立浏览器配置目录，绕开 Chromium 单实例转发（见 PROFILE_ROOT）。
-# Chromium 系特征文件。chrome_elf.dll / chrome_100_percent.pak 是
-# Chromium 专属，在 exe 同目录即可采信；icudtl.dat 太通用（Windows
-# System32 也自带），仅在版本号命名的目录（Chromium 安装布局）中采信。
-#
-# Edge 会给 Chromium 的同名文件加自家前缀，实测（157.0.4341.42 目录）：
-#   缺 chrome_elf.dll / chrome_100_percent.pak，只有 msedge_elf.dll /
-#   msedge_100_percent.pak。所以「版本号目录」这一组必须两种前缀都认，
-#   否则 Edge 的版本目录永远判不出 Chromium。exe 同目录（非版本号）这一
-#   组保守起见维持原样，不动普通程序的判定结果。
-CHROMIUM_EXE_DIR_MARKERS = ("chrome_elf.dll", "chrome_100_percent.pak")
+# Chromium 系特征文件。chrome_elf.dll / chrome_100_percent.pak 是 Chromium
+# 专属，可采信。Edge 从 Chromium 同源文件改名为自家的 msedge_elf.dll /
+# msedge_100_percent.pak，实测 Edge 157/156 两个版本目录与安装根里
+# **一个 chrome_elf.dll 都没有**，所以两套前缀都必须认。
+# icudtl.dat 太通用（Windows System32 也自带），只在版本号命名的目录
+# （Chromium 安装布局）里采信。
+CHROMIUM_EXE_DIR_MARKERS = ("chrome_elf.dll", "chrome_100_percent.pak",
+                            "msedge_elf.dll", "msedge_100_percent.pak")
+# 只需要「elf 特征」的场合（normalize 的向上找存根）用这一组。
 CHROMIUM_ELF_MARKERS = ("chrome_elf.dll", "msedge_elf.dll")
-CHROMIUM_SUBDIR_MARKERS = ("chrome_elf.dll", "msedge_elf.dll",
-                           "chrome_100_percent.pak", "msedge_100_percent.pak",
-                           "icudtl.dat")
 _VERSION_DIR_RE = re.compile(r"^\d+(\.\d+)+$")
 
 # 会把自己藏在 <安装根>\Application\<版本号>\ 里、且安装根留了同名启动
@@ -136,12 +132,17 @@ class LaunchHandle:
 def _version_fields(exe_path: Path) -> tuple:
     """返回 (company, product)，获取失败时为空串。
 
-    优先 pywin32（快），失败回退 PowerShell 查询。
+    优先 pywin32（快），拿不到再用 PowerShell 兜底。
+
+    判空必须用 any(result)：("", "") 是**非空元组**，直接 `if result:` 会把
+    "什么都没查到"当成成功返回，PowerShell 兜底因此永不执行（实测 Edge 的
+    msedge.exe：pywin32 因缺 'Translated' 表返回 ("","")，而 PowerShell 能
+    拿到 ("Microsoft Corporation", "Microsoft Edge")）。
     """
     for fn in (_verinfo_win32, _verinfo_ps):
         try:
             result = fn(exe_path)
-            if result:
+            if result and any(result):
                 return result
         except Exception:
             continue
@@ -149,22 +150,35 @@ def _version_fields(exe_path: Path) -> tuple:
 
 
 def _verinfo_win32(exe_path: Path) -> tuple:
+    """用 pywin32 读 (company, product)；读不到时返回 ("", "")。
+
+    注意：GetFileVersionInfo(path, "\\\\") 返回的是 VS_FIXEDFILEINFO，里面
+    **没有** "Translated" 键；翻译表必须单独从 "\\\\VarFileInfo\\\\Translation"
+    取。旧代码读 info["Translated"] 必然 KeyError，于是这条快路径对所有 exe
+    都返回空，才让 PowerShell 兜底成了唯一出路。
+    """
     import win32api
 
-    info = win32api.GetFileVersionInfo(str(exe_path), "\\")
-    company = product = ""
+    target = str(exe_path)
     try:
-        for lang, codepage in info["Translated"]:
-            base = "\\StringFileInfo\\%04X%04X\\" % (lang, codepage)
+        translations = win32api.GetFileVersionInfo(
+            target, "\\VarFileInfo\\Translation") or ()
+    except Exception:
+        translations = ()
+    if not translations:
+        translations = ((0x0409, 0x04B0),)      # en-US Unicode 兜底
+    for lang, codepage in translations:
+        base = "\\StringFileInfo\\%04X%04X\\" % (lang, codepage)
+        try:
             company = win32api.GetFileVersionInfo(
-                str(exe_path), base + "CompanyName") or ""
+                target, base + "CompanyName") or ""
             product = win32api.GetFileVersionInfo(
-                str(exe_path), base + "ProductName") or ""
-            if company or product:
-                break
-    except (KeyError, IndexError):
-        pass
-    return str(company), str(product)
+                target, base + "ProductName") or ""
+        except Exception:
+            continue
+        if company or product:
+            return str(company), str(product)
+    return "", ""
 
 
 def _verinfo_ps(exe_path: Path) -> tuple:
@@ -348,13 +362,14 @@ def _is_stub_with_elf(directory: Path, exe_name: str) -> bool:
 def _chromium_evidence(target: Path) -> str | None:
     """返回"这是 Chromium 系"的依据（用户可读）；查不到返回 None。
 
-    按 Chromium 的安装布局分三种情况看：
-    1. exe 同目录的 Chromium 专属文件（chrome_elf.dll 等）——最可信；
-    2. 父目录名就是版本号（用户从版本目录拖进来的 exe）：该目录本身即
-       Chromium 程序目录，先看它自己的特征文件（Edge 在这里只有
-       msedge_elf.dll / icudtl.dat），再看上一层目录的 elf 文件；
-    3. 父目录不是版本号（Application\\msedge.exe 这种存根）：扫父目录下
-       版本号命名的子目录。
+    按序命中即返回，保证只靠目录布局也能判定，不依赖某个具体版本目录：
+    1. exe 同目录的 Chromium 专属文件（chrome_elf.dll / chrome_100_percent.pak
+       以及 Edge 的 msedge_elf.dll / msedge_100_percent.pak）；
+    2. exe 同目录的 icudtl.dat，**仅当该目录名是版本号**时采信——Edge/Chrome
+       的版本目录里都有它，而 System32 那个同名文件不该把普通程序带偏；
+    3. 父目录是版本号（用户从版本目录拖进来的 exe）→ 看祖父目录的同目录标记；
+       父目录不是版本号（Application\\msedge.exe 这种存根）→ 扫父目录下版本号
+       命名的子目录。
     """
     parent = target.parent
     try:
@@ -363,19 +378,19 @@ def _chromium_evidence(target: Path) -> str | None:
         for marker in CHROMIUM_EXE_DIR_MARKERS:
             if (parent / marker).is_file():
                 return f"检测到 Chromium 特征文件 {marker}"
-        if _VERSION_DIR_RE.match(parent.name):
-            for marker in CHROMIUM_SUBDIR_MARKERS:
-                if (parent / marker).is_file():
-                    return f"版本目录 {parent.name}/{marker}"
+        is_version_dir = bool(_VERSION_DIR_RE.match(parent.name))
+        if is_version_dir and (parent / "icudtl.dat").is_file():
+            return f"版本目录 {parent.name}/icudtl.dat"
+        if is_version_dir:
             upper = parent.parent
-            for marker in CHROMIUM_ELF_MARKERS:
+            for marker in CHROMIUM_EXE_DIR_MARKERS:
                 if (upper / marker).is_file():
                     return f"版本目录上一级 {marker}"
             return None
         for sub in sorted(parent.iterdir()):
             if not sub.is_dir() or not _VERSION_DIR_RE.match(sub.name):
                 continue
-            for marker in CHROMIUM_SUBDIR_MARKERS:
+            for marker in CHROMIUM_EXE_DIR_MARKERS + ("icudtl.dat",):
                 if (sub / marker).is_file():
                     return f"检测到 Chromium 特征文件 {sub.name}/{marker}"
     except OSError:

@@ -756,21 +756,145 @@ class NormalizeExePathTest(unittest.TestCase):
 
 
 class EdgeVersionDirRouteModeTest(unittest.TestCase):
-    """通道判定：版本目录里的 Edge 也必须判成 proxy，普通程序不受影响。"""
+    """通道判定验收表：真机上这些路径的判定必须成立。"""
 
-    def test_edge_version_dir_is_proxy(self):
+    def _assert_proxy(self, exe: Path) -> None:
+        self.assertTrue(exe.is_file(), f"路径不存在：{exe}")
+        mode, reason = launcher.explain_route_mode(exe)
+        self.assertEqual(mode, "proxy", f"{exe} -> {mode}（{reason}）")
+
+    def test_reported_version_dir_is_proxy(self):
         exe = edge_version_exe()
         if exe is None:
             self.skipTest("本机没有 Edge，跳过真机路径用例")
-        mode = launcher.detect_route_mode(str(exe))
-        self.assertEqual(mode, "proxy",
-                         launcher.explain_route_mode(str(exe))[1])
+        self._assert_proxy(exe)
+
+    def test_other_version_dir_is_proxy(self):
+        """Edge 同时留着上一个版本目录，两个都得判对。"""
+        other = EDGE_APP_DIR / "156.0.4314.58" / "msedge.exe"
+        if not other.is_file():
+            self.skipTest("本机没有 156.0.4314.58 版本目录")
+        self._assert_proxy(other)
+
+    def test_application_stub_is_proxy(self):
+        if not EDGE_STUB_EXE.is_file():
+            self.skipTest("本机没有 Edge 启动存根")
+        self._assert_proxy(EDGE_STUB_EXE)
+
+    def test_helper_exe_in_version_dir_is_proxy(self):
+        """msedge_proxy.exe 是族成员，可能被单独拖进来绑定。"""
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        helper = exe.parent / "msedge_proxy.exe"
+        if not helper.is_file():
+            self.skipTest("该版本目录没有 msedge_proxy.exe")
+        self._assert_proxy(helper)
 
     def test_notepad_still_inject(self):
         self.assertEqual(launcher.detect_route_mode(str(NOTEPAD_EXE)),
                          "inject")
         mode, reason = launcher.explain_route_mode(str(NOTEPAD_EXE))
         self.assertEqual(mode, "inject", reason)
+
+
+class VersionFieldsFallbackTest(unittest.TestCase):
+    """_version_fields：pywin32 的空结果不能掩盖 PowerShell 兜底。"""
+
+    def test_falls_back_to_powershell_when_win32_is_empty(self):
+        """("","") 是非空元组，旧代码 `if result:` 会把它当成成功返回。"""
+        with mock.patch.object(launcher, "_verinfo_win32",
+                               return_value=("", "")), \
+                mock.patch.object(launcher, "_verinfo_ps",
+                                  return_value=("Microsoft Corporation",
+                                                "Microsoft Edge")) as fake_ps:
+            self.assertEqual(launcher._version_fields(NOTEPAD_EXE),
+                             ("Microsoft Corporation", "Microsoft Edge"))
+            fake_ps.assert_called_once()
+
+    def test_win32_value_wins_when_present(self):
+        with mock.patch.object(launcher, "_verinfo_win32",
+                               return_value=("Tencent", "TIM")), \
+                mock.patch.object(launcher, "_verinfo_ps") as fake_ps:
+            self.assertEqual(launcher._version_fields(NOTEPAD_EXE),
+                             ("Tencent", "TIM"))
+            fake_ps.assert_not_called()
+
+    def test_both_sources_empty_returns_empty(self):
+        with mock.patch.object(launcher, "_verinfo_win32",
+                               return_value=("", "")), \
+                mock.patch.object(launcher, "_verinfo_ps",
+                                  return_value=("", "")):
+            self.assertEqual(launcher._version_fields(NOTEPAD_EXE), ("", ""))
+
+    def test_real_edge_version_fields_are_readable(self):
+        """真机 Edge：翻译表在 VarFileInfo，旧代码读 info["Translated"] 必然落空。"""
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        company, product = launcher._version_fields(exe)
+        self.assertIn("Microsoft", company)
+        self.assertIn("Edge", product)
+
+
+class ChromiumLayoutEvidenceTest(unittest.TestCase):
+    """只靠目录布局判定：不绑定某个具体版本目录，也不放行 System32 的 icudtl。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="netpicker_layout_"))
+        # 这些用例只验证目录布局，版本信息兜底固定为空，避免真起 PowerShell
+        patcher = mock.patch.object(launcher, "_version_fields",
+                                    return_value=("", ""))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _touch(self, *parts) -> Path:
+        path = self.tmp.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+        return path
+
+    def _assert_proxy(self, exe: Path) -> None:
+        mode, reason = launcher.explain_route_mode(exe)
+        self.assertEqual(mode, "proxy", f"{exe} -> {mode}（{reason}）")
+
+    def test_future_version_dir_with_only_icudtl(self):
+        """版本号目录 + 只有一个 icudtl.dat → proxy（不依赖 156/157 这种具体版本）。"""
+        exe = self._touch("app", "999.0.1.1", "msedge.exe")
+        self._touch("app", "999.0.1.1", "icudtl.dat")
+        self._assert_proxy(exe)
+
+    def test_edge_prefixed_marker_counts(self):
+        """Edge 改名后的 msedge_elf.dll / msedge_100_percent.pak 也算特征。"""
+        exe = self._touch("EdgeB", "1.2.3.4", "msedge.exe")
+        self._touch("EdgeB", "1.2.3.4", "msedge_elf.dll")
+        self._assert_proxy(exe)
+
+        exe2 = self._touch("EdgeC", "1.2.3.4", "msedge.exe")
+        self._touch("EdgeC", "1.2.3.4", "msedge_100_percent.pak")
+        self._assert_proxy(exe2)
+
+    def test_grandparent_marker_counts(self):
+        """父目录是版本号但自身无标记，祖父目录有标记 → proxy。"""
+        exe = self._touch("EdgeD", "1.2.3.4", "msedge.exe")
+        self._touch("EdgeD", "chrome_elf.dll")
+        self._assert_proxy(exe)
+
+    def test_stub_dir_scans_version_subdirs(self):
+        """Application\\msedge.exe 这种存根：靠版本号子目录的特征判定。"""
+        exe = self._touch("EdgeE", "msedge.exe")
+        self._touch("EdgeE", "5.6.7.8", "icudtl.dat")
+        self._assert_proxy(exe)
+
+    def test_icudtl_outside_version_dir_is_ignored(self):
+        """普通目录里的 icudtl.dat 不采信（System32 也有一个同名文件）。"""
+        exe = self._touch("plain", "tool.exe")
+        self._touch("plain", "icudtl.dat")
+        mode, reason = launcher.explain_route_mode(exe)
+        self.assertEqual(mode, "inject", f"{exe} -> {mode}（{reason}）")
 
 
 class ConfigPathMigrationTest(unittest.TestCase):
