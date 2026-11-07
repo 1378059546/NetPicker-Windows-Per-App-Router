@@ -129,24 +129,40 @@ class LaunchHandle:
         return kill_tree(self.proc.pid)
 
 
+# 版本信息缓存：path.lower() → (company, product)。空结果也缓存（负缓存），
+# 否则缺版本信息的 exe 每判一次通道就要起一次 PowerShell。
+# 只放内存、不落盘：exe 换了版本但路径不变时可能拿到旧值，但判通道只看
+# 厂商/产品名里的关键词，这类变化不影响结论。
+_VERINFO_CACHE: dict = {}
+
+
 def _version_fields(exe_path: Path) -> tuple:
-    """返回 (company, product)，获取失败时为空串。
+    """返回 (company, product)；两个字段都非空才算读到，否则 ("", "")。
 
-    优先 pywin32（快），拿不到再用 PowerShell 兜底。
+    优先 pywin32（快），拿不到再用 PowerShell 兜底。两处历史坑：
+    1. 判空不能用 `if result:`——("", "") 是**非空元组**，会把"什么都没查到"
+       当成成功返回，PowerShell 兜底因此永不执行；
+    2. 只有一个字段也当没读到，交给下一个来源再试。
 
-    判空必须用 any(result)：("", "") 是**非空元组**，直接 `if result:` 会把
-    "什么都没查到"当成成功返回，PowerShell 兜底因此永不执行（实测 Edge 的
-    msedge.exe：pywin32 因缺 'Translated' 表返回 ("","")，而 PowerShell 能
-    拿到 ("Microsoft Corporation", "Microsoft Edge")）。
+    结果进进程内缓存（含负缓存，见 _VERINFO_CACHE）：判通道会被 UI 线程
+    （提示框）调到，PowerShell 一次几百毫秒，同一 exe 只该查一次。
     """
+    key = str(exe_path).lower()
+    cached = _VERINFO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    result = ("", "")
     for fn in (_verinfo_win32, _verinfo_ps):
         try:
-            result = fn(exe_path)
-            if result and any(result):
-                return result
+            value = fn(exe_path) or ("", "")
+            company, product = str(value[0] or ""), str(value[1] or "")
         except Exception:
             continue
-    return "", ""
+        if company and product:
+            result = (company, product)
+            break
+    _VERINFO_CACHE[key] = result
+    return result
 
 
 def _verinfo_win32(exe_path: Path) -> tuple:
@@ -182,13 +198,17 @@ def _verinfo_win32(exe_path: Path) -> tuple:
 
 
 def _verinfo_ps(exe_path: Path) -> tuple:
+    """PowerShell 兜底读版本信息；超时视为失败（返回空串对）。
+
+    超时收紧到 3 秒：这条会被 UI 线程（提示框）间接触发，最坏卡顿必须可控。
+    """
     out = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
          "$v=(Get-Item -LiteralPath '%s').VersionInfo;"
          "Write-Output $v.CompanyName; Write-Output $v.ProductName"
          % str(exe_path).replace("'", "''")],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=8, creationflags=CREATE_NO_WINDOW,
+        timeout=3, creationflags=CREATE_NO_WINDOW,
     )
     lines = [ln.strip() for ln in out.stdout.splitlines()]
     company = lines[0] if len(lines) > 0 else ""

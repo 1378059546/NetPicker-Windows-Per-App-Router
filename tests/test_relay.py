@@ -799,12 +799,28 @@ class EdgeVersionDirRouteModeTest(unittest.TestCase):
 
 
 class VersionFieldsFallbackTest(unittest.TestCase):
-    """_version_fields：pywin32 的空结果不能掩盖 PowerShell 兜底。"""
+    """_version_fields：pywin32 的空结果不能掩盖 PowerShell 兜底，且带缓存。"""
 
-    def test_falls_back_to_powershell_when_win32_is_empty(self):
+    def setUp(self):
+        # 缓存是进程级共享的，逐条用例前清掉，避免互相串味
+        launcher._VERINFO_CACHE.clear()
+        self.addCleanup(launcher._VERINFO_CACHE.clear)
+
+    def test_version_fields_uses_ps_fallback_when_win32_empty(self):
         """("","") 是非空元组，旧代码 `if result:` 会把它当成成功返回。"""
         with mock.patch.object(launcher, "_verinfo_win32",
                                return_value=("", "")), \
+                mock.patch.object(launcher, "_verinfo_ps",
+                                  return_value=("Microsoft Corporation",
+                                                "Microsoft Edge")) as fake_ps:
+            self.assertEqual(launcher._version_fields(NOTEPAD_EXE),
+                             ("Microsoft Corporation", "Microsoft Edge"))
+            fake_ps.assert_called_once()
+
+    def test_version_fields_ignores_partial_win32_result(self):
+        """只有一个字段不算读到（变异：and 改 or 会被这条抓住）。"""
+        with mock.patch.object(launcher, "_verinfo_win32",
+                               return_value=("Tencent", "")), \
                 mock.patch.object(launcher, "_verinfo_ps",
                                   return_value=("Microsoft Corporation",
                                                 "Microsoft Edge")) as fake_ps:
@@ -827,6 +843,50 @@ class VersionFieldsFallbackTest(unittest.TestCase):
                                   return_value=("", "")):
             self.assertEqual(launcher._version_fields(NOTEPAD_EXE), ("", ""))
 
+    def test_version_fields_caches_negative(self):
+        """不存在的路径也缓存：连续两次只查一次 PowerShell。"""
+        missing = Path(r"C:\no such dir\nothing-here.exe")
+        with mock.patch.object(launcher, "_verinfo_win32",
+                               return_value=("", "")), \
+                mock.patch.object(launcher, "_verinfo_ps",
+                                  return_value=("", "")) as fake_ps:
+            self.assertEqual(launcher._version_fields(missing), ("", ""))
+            self.assertEqual(launcher._version_fields(missing), ("", ""))
+            fake_ps.assert_called_once()
+
+    def test_version_fields_caches_positive(self):
+        """命中缓存后两个来源都不再被调用。"""
+        with mock.patch.object(launcher, "_verinfo_win32",
+                               return_value=("Tencent", "TIM")) as fake_win32, \
+                mock.patch.object(launcher, "_verinfo_ps") as fake_ps:
+            self.assertEqual(launcher._version_fields(NOTEPAD_EXE),
+                             ("Tencent", "TIM"))
+            self.assertEqual(launcher._version_fields(NOTEPAD_EXE),
+                             ("Tencent", "TIM"))
+            fake_win32.assert_called_once()
+            fake_ps.assert_not_called()
+
+    def test_powershell_timeout_is_three_seconds(self):
+        """超时必须收紧到 3 秒（UI 线程会间接触发这条）。"""
+        with mock.patch.object(launcher.subprocess, "run") as fake_run:
+            fake_run.return_value = mock.Mock(stdout="", returncode=0)
+            launcher._verinfo_ps(NOTEPAD_EXE)
+            self.assertEqual(fake_run.call_args.kwargs["timeout"], 3)
+
+    def test_powershell_timeout_expired_is_treated_as_failure(self):
+        """超时视为失败并进负缓存，不抛给调用方。"""
+        missing = Path(r"C:\no such dir\slow.exe")
+        expired = launcher.subprocess.TimeoutExpired(cmd="powershell",
+                                                    timeout=3)
+        with mock.patch.object(launcher, "_verinfo_win32",
+                               return_value=("", "")), \
+                mock.patch.object(launcher, "_verinfo_ps",
+                                  side_effect=expired) as fake_ps:
+            self.assertEqual(launcher._version_fields(missing), ("", ""))
+            self.assertIn(str(missing).lower(), launcher._VERINFO_CACHE)
+            self.assertEqual(launcher._version_fields(missing), ("", ""))
+            fake_ps.assert_called_once()
+
     def test_real_edge_version_fields_are_readable(self):
         """真机 Edge：翻译表在 VarFileInfo，旧代码读 info["Translated"] 必然落空。"""
         exe = edge_version_exe()
@@ -835,6 +895,35 @@ class VersionFieldsFallbackTest(unittest.TestCase):
         company, product = launcher._version_fields(exe)
         self.assertIn("Microsoft", company)
         self.assertIn("Edge", product)
+
+
+class VersionInfoCacheIsolationTest(unittest.TestCase):
+    """Edge 靠特征文件就命中，不该再走 PE 兜底（也就不该起 PowerShell）。"""
+
+    def setUp(self):
+        launcher._VERINFO_CACHE.clear()
+        self.addCleanup(launcher._VERINFO_CACHE.clear)
+
+    def test_edge_detection_does_not_touch_powershell(self):
+        exe = edge_version_exe()
+        if exe is None:
+            self.skipTest("本机没有 Edge，跳过真机路径用例")
+        self.assertEqual(launcher.detect_route_mode(str(exe)), "proxy")
+        key = str(exe).lower()
+        self.assertNotIn(key, launcher._VERINFO_CACHE,
+                         f"Edge 走特征分支即可，不该读版本信息：{key}")
+        self.assertEqual(launcher._VERINFO_CACHE, {},
+                         "版本信息缓存应为空，说明没有触发 PowerShell 兜底")
+
+    def test_ordinary_exe_still_gets_cached(self):
+        """普通 exe 才该走版本信息这条路，且只走一次。"""
+        self.assertEqual(launcher.detect_route_mode(str(NOTEPAD_EXE)),
+                         "inject")
+        self.assertIn(str(NOTEPAD_EXE).lower(), launcher._VERINFO_CACHE)
+        before = dict(launcher._VERINFO_CACHE)
+        self.assertEqual(launcher.detect_route_mode(str(NOTEPAD_EXE)),
+                         "inject")
+        self.assertEqual(launcher._VERINFO_CACHE, before, "第二次应命中缓存")
 
 
 class ChromiumLayoutEvidenceTest(unittest.TestCase):
