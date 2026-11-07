@@ -1182,9 +1182,11 @@ class RouteDetectionPerformanceTest(unittest.TestCase):
     def test_route_detection_on_ordinary_exe_is_fast(self):
         """普通 exe 判通道耗时护栏（30ms）。
 
-        守的是「把 os.scandir 退回 sorted(parent.iterdir())」这类整体性能回退
-        （实测会到 49.9–56.6ms，30ms 阈值下确定性变红）。它**不**负责发现
-        「只删掉名字闸门」——那种退化耗时仍有 5–9ms，由
+        守的是「名字闸门与 os.scandir 一起被还原（= 177cab4 的扫法）」这类
+        整体回退（实测 52.7–59.3ms，30ms 阈值下 5/5 红，跨两套机器负载）；
+        只还原 scandir、闸门仍在时耗时 4.1–5.1ms，这条用例是绿的——那种
+        单点退化由下面的 spy 断言配合代码审阅兜住。它**不**负责发现「只删掉
+        名字闸门」的退化：那种耗时仍有 5–9ms，由
         test_non_chromium_exe_never_scans_parent_dir 的 scandir spy 断言负责。
         """
         target = Path(r"C:\Windows\System32\notepad.exe")
