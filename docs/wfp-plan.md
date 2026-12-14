@@ -1,0 +1,254 @@
+# NetPicker WFP 方案落地清单
+
+> 状态：已确认方向（2026-12-11）
+> 目标：将“按应用选网卡/出口”的执行层从用户态 hack（ForceBindIP 注入 / SOCKS 代理 / 事后监控）迁移到 **Windows Filtering Platform (WFP) 内核 callout**，实现可控、可诊断、可回滚的应用分流。
+
+## 0. 背景与现状（为什么要换）
+
+当前项目（`D:\software\NetPicker`）的现实瓶颈：
+
+- Windows 没有原生“按应用选择网卡”的稳定 API；现有实现只能绕路。
+- `ForceBindIP` 注入：仅覆盖部分 WinSock IPv4；bind 失败可能回退默认路由；子进程/服务/UWP/部分游戏覆盖不足。
+- `relay.py` + 启动参数代理：仅对支持 `--proxy-server` 的 Chromium 类较有效；仅 SOCKS5 CONNECT/IPv4，UDP/QUIC/IPv6 不覆盖。
+- `family_sentinel` / `monitor/judge()`：事后告警，不能强制分流。
+
+结论：要支持**游戏 + UWP + 子进程 + UDP/IPv6**，必须进入内核执行层；WFP bind-redirect 是最贴合“选出口网卡”的路线。
+
+---
+
+## 1. 范围定义
+
+### MVP（先做成）
+- Windows 10/11 x64。
+- 按应用规则把 **TCP/UDP 出站** 固定到指定物理网卡。
+- 规则匹配：`exe 路径（AppID）`；进程名仅用于展示，不作为内核唯一键。
+- 网卡选择：按 `InterfaceLuid/IfIndex` 绑定到该网卡当前主 IPv4（必要时 IPv6）。
+- 生效方式：对新建连接/新 bind 生效；已存在连接提示“需重启应用”。
+- 失败策略：规则可配置 `strict`（失败即阻断）/`compat`（失败回退系统默认）。
+- 可观测：命中次数、最近命中进程、当前源 IP、失败原因、驱动/服务状态。
+
+### V1（MVP 后）
+- UWP（`PACKAGE_ID` / Package Family Name）匹配。
+- 子进程/应用族继承策略（同目录/同签名子进程，谨慎启用）。
+- 网卡变更（DHCP/漫游/禁用）自动重算源地址。
+- 配置持久化、导入导出、诊断包（日志+规则+网卡快照）。
+
+### 明确不做（先不承诺）
+- 按每个 socket 动态智能选路/测速。
+- VPN/隧道场景全兼容（先做冲突检测与告警）。
+- 内核里做 DNS/内容识别。
+- 反作弊游戏“保证可用”（以实测白名单/黑名单与支持等级声明为准）。
+
+---
+
+## 2. 总体架构
+
+```text
+NetPicker.UI (C#/WPF；或现有 Python UI 过渡原型)
+    |
+    | named pipe / local RPC (JSON/protobuf)
+    v
+NetPicker.Service (Windows Service, LocalSystem)
+    - 规则编译/校验/持久化
+    - 网卡枚举与 IP 解析 (GetAdaptersAddresses/NotifyIpInterfaceChange)
+    - 下发规则到驱动 (IOCTL)
+    - 状态聚合/事件日志/诊断
+    - watchdog（驱动异常时回滚策略）
+    |
+    | IOCTL (METHOD_BUFFERED, 固定结构体+版本号)
+    v
+NetPickerWfp.sys (KMDF/WDM callout driver)
+    - Callout 注册/分层管理
+    - 规则表（RCU/读写锁，快路径只读）
+    - ALE 分类回调：改写 bind 源地址 / 鉴权放行阻断
+    - 计数与事件环形缓冲（供用户态拉取）
+```
+
+分工原则：
+- **驱动只做判定与最小改写**：匹配 -> 选源地址 -> 改写/放行/阻断。无 DNS、无用户态回调阻塞。
+- **服务做复杂逻辑**：网卡名/LUID/IP 解析、策略组合、持久化、升级。
+- **UI 不直连驱动**。
+
+---
+
+## 3. 规则模型（建议）
+
+```text
+Rule {
+  id: uuid
+  enabled: bool
+  name: string
+  match: {
+    type: "exe_path" | "uwp_pfn" | "app_group"
+    exe_path?: "C:\\Games\\Foo\\foo.exe"   // 服务端统一规范化路径
+    uwp_pfn?: "Microsoft.MinecraftUWP_..."
+    group_id?: uuid
+  }
+  action: {
+    egress_if_luid: uint64
+    mode: "strict" | "compat"
+    ipv4: "prefer_nic_primary" | "fixed"
+    ipv6: "prefer_nic_primary" | "fixed" | "disabled"
+    fixed_v4?: ip
+    fixed_v6?: ip
+  }
+  scope: {
+    protocols: ["tcp","udp"]
+    direction: ["outbound"]
+    loopback_exempt: true
+    local_bind_exempt: true      // 已显式绑定非 0.0.0.0 时默认跳过（PoC 可配置）
+  }
+  priority: int
+}
+```
+
+内核下发表（紧凑、固定版本）：
+- `version`, `rule_count`, `generation_id`
+- 每条：`match_type`, `app_id_hash/full_path_blob_offset`, `if_luid`, `v4_addr`, `v6_addr`, `flags(mode/protocols/exemptions)`
+
+注意：
+- AppID 规范化必须统一（`C:\...` vs `\Device\HarddiskVolume...`），避免漏匹配；日志同时记录原始与规范化 AppID。
+- 规则更新采用“整表原子替换”（生成新表 + 交换指针），避免分类回调看到半更新状态。
+
+---
+
+## 4. WFP 分层与 Callout 设计
+
+### 核心分层（MVP）
+- `FWPM_LAYER_ALE_BIND_REDIRECT_V4` / `V6`
+  - 目的：在 bind/隐式 bind 时改写本地源地址为目标网卡 IP。
+  - 适用：TCP/UDP 出站；UDP 场景尤其依赖这里（connect-redirect 不适合改本地源选择）。
+- `FWPM_LAYER_ALE_AUTH_CONNECT_V4` / `V6`
+  - 目的：审计/兜底 enforcement。若发现未按预期绑定（或无法在 bind 阶段处理的情况），`strict` 可阻断，`compat` 放行并记录。
+  - 不在此层做源地址改写。
+
+### 可选/后续
+- `FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4/V6`：观测/诊断端口分配问题。
+- `ALE_AUTH_RECV_ACCEPT_*`：通常不需要（本项目非入站目标）。
+
+### Callout 关键行为
+1. 分类回调拿到 `FWP_CONDITION_ALE_APP_ID`（必要时 `ALE_USER_ID` / `ALE_PACKAGE_ID`）。
+2. 快速过滤：非目标协议/非出站/loopback（按配置）直接 `permit`。
+3. 查规则表（只读）。无命中 -> `permit`。
+4. 解析目标源地址：
+   - IPv4：目标网卡主地址；IPv6 同理（link-local 需注意 scope/接口）。
+   - 若网卡无可用地址：`strict` -> `block`；`compat` -> `permit + reason=NO_ADDR`。
+5. bind-redirect：
+   - 仅当本地地址为通配（`0.0.0.0`/`::`）或策略允许覆盖时改写。
+   - 端口为 0 保持 0（系统分配临时端口）；非 0 谨慎处理冲突。
+6. 记录计数/事件（限频，避免日志风暴）。
+
+---
+
+## 5. 关键技术决策（需 PoC 验证）
+
+1. **“选网卡”落地方式**：以“改写源 IP 到该网卡地址”为主。验证 Windows 路由选择与强主机/弱主机场景下行为。
+2. **隐式 bind 覆盖**：确认 TCP connect 未显式 bind 时，ALE_BIND_REDIRECT 也能触发并改写（PoC 核心）。
+3. **UDP 行为**：确认游戏常见 UDP 模式（sendto/connect UDP socket）都能被 bind-redirect 覆盖。
+4. **已绑定非通配地址**：默认不强改（避免破坏应用）；提供高级开关。
+5. **Loopback 豁免**：默认豁免 `127.0.0.1/::1`，防止 IPC 自毁。
+6. **UWP**：MVP 先不承诺；V1 用 `ALE_PACKAGE_ID` 匹配并实测 Store 应用/Win32 broker。
+7. **IPv6**：MVP 可先 IPv4 打通 + IPv6 开关；若目标环境有 IPv6 游戏/QUIC，再补齐 V6。
+8. **Fail 模式**：默认 `compat`（不让用户断网）；游戏专用规则可选 `strict`。
+
+---
+
+## 6. PoC 里程碑（最小可验证）
+
+### PoC-0：环境与骨架
+- 准备：WDK/VS、测试 VM（Win10/11）、测试签名（`testsigning`）、调试（WinDbg/KDNET）。
+- 产物：能安装/启动/卸载的最小 KMDF 驱动；注册一个 callout；只做日志。
+
+验收：驱动加载卸载稳定，无 BSOD；能看到目标进程 connect/bind 事件。
+
+### PoC-1：硬编码 bind redirect（核心）
+- 硬编码：`msedge.exe`（或自写 UDP 客户端） -> 指定网卡 IPv4。
+- 在 `ALE_BIND_REDIRECT_V4` 改写源地址。
+- 用户态控制台：安装 callout、开关规则。
+
+验收：
+- TCP：目标应用外网请求的源 IP/出口网卡符合预期（抓包/目标站点回显 IP 验证）。
+- UDP：DNS/QUIC 或自写 UDP demo 的源地址符合预期。
+- 未命中应用不受影响。
+
+### PoC-2：规则下发与网卡变化
+- IOCTL 下发规则表（至少按 exe 路径匹配）。
+- 服务枚举网卡并解析 LUID->IP；网卡 IP 变化后更新规则。
+
+验收：切换/重连网卡后规则自动恢复；无规则时系统行为正常。
+
+### PoC-3：游戏/子进程/UWP 侦察
+- 选 1 个 UDP 游戏、1 个启动器+子进程游戏、1 个 UWP 应用实测。
+- 记录：AppID、是否有子进程、UDP 模式、是否命中 bind-redirect、是否需要 UWP package 匹配。
+
+验收：输出兼容性矩阵，决定 MVP/V1 边界（不做“全支持”承诺）。
+
+> 进度（2026-12-14）：已先完成“应用可用性”前置能力并在 Win10 22H2 VM 验证——
+> 1）`strict` 模式改写显式 bind（解决 TIM 类应用）；2）`ALE_CONNECT_REDIRECT` 改写 TCP
+> 源地址（解决浏览器/IM 等从不显式 bind 的应用）；3）IPv6 bind/connect 改写与 v4 同语义；
+> 4）`wfp_setup.exe install-service` 服务化（自动启动、规则注册表持久化、开机/BFE 重启重放）。
+> 5）DDNet 20.2.1 真实游戏实测通过：UDP 握手 + HTTPS 主列表均可按规则分流，坏地址规则下
+> 宿主抓包 0 包；期间发现并修复 TCP 隐式 bind 改写破坏 libcurl 线程解析器（loopback socketpair）
+> 的问题——TCP 源选择统一由 connect 层负责，bind 层只改 UDP。UWP 侦察仍未开始。
+
+---
+
+## 7. 验证矩阵（每轮必跑）
+
+| 场景 | 期望 |
+|---|---|
+| 普通 TCP（curl/浏览器） | 出口 IP = 选定网卡 IP |
+| UDP（DNS/QUIC/自写 UDP demo） | 出口 IP = 选定网卡 IP |
+| 未命中应用 | 行为与原系统一致 |
+| 网卡禁用/无 IP（strict） | 新连接被阻断，UI 有明确原因 |
+| 网卡禁用/无 IP（compat） | 回退默认路由，UI 告警 |
+| loopback/本机 IPC | 不受影响 |
+| 已显式 bind 本地 IP 的应用 | 按配置跳过/覆盖，行为可解释 |
+| IPv6（若启用） | V6 出口正确；无 V6 地址时按策略处理 |
+| 服务/驱动停止 | 可控回滚（不残留导致断网） |
+| 高并发连接 | 无明显延迟、无 BSOD、无规则表竞争问题 |
+
+观测手段：Wireshark（按接口抓包）、`Get-NetTCPConnection`/`Get-NetUDPEndpoint`、驱动 ETW 日志、服务事件日志。
+
+---
+
+## 8. 风险与缓解
+
+- **驱动签名/发布门槛**：EV + Attestation/WHQL 流程长。缓解：PoC 用测试签名；商业化尽早启动签名链路。
+- **BSOD/系统断网风险**：内核 bug 影响全机。缓解：VM 开发；最小 callout；严格输入校验；fail-open 开关；一键卸载/恢复脚本。
+- **反作弊冲突**：部分游戏可能拒绝或与内核组件冲突。缓解：不注入游戏进程；提供排除名单；实测矩阵声明支持等级。
+- **UWP 复杂度**：包身份/代理进程/loopback 限制。缓解：MVP 不承诺，单独里程碑。
+- **VPN/安全软件共存**：WFP sublayer 权重冲突。缓解：明确 sublayer 权重、记录冲突、提供诊断。
+- **路径规范化**：AppID 形态不一致导致漏匹配。缓解：服务端统一规范化；日志打印原始/规范化 AppID。
+- **IPv6/link-local**：scope id 易错。缓解：PoC 先 IPv4 打通，IPv6 单独用例。
+
+---
+
+## 9. 建议的代码/仓库落点
+
+```text
+D:\software\NetPicker\
+  docs/
+    wfp-plan.md                # 本文档
+    wfp-compat-matrix.md       # PoC-3 实测结果
+  driver/                      # WFP callout (C/WDK, KMDF)
+  service/                     # Windows Service (C#/.NET 8)
+  ui/                          # 现有 Python UI 过渡或新 C# UI
+  shared/                      # IOCTL 协议/规则结构定义
+  tools/
+    rulectl/                   # 命令行下发规则/查看状态（PoC 必备）
+```
+
+过渡策略：
+- 先保留现有 Python UI 做控制台原型（调用 rulectl/service API）。
+- 执行层不再投入 ForceBindIP/relay 修补；旧代码仅保留“兼容模式”或后续移除。
+
+---
+
+## 10. 下一步（建议开工顺序）
+
+1. 建 `wfp-compat-matrix.md` 实测模板（本仓库已建）。
+2. 搭 PoC-0 驱动骨架（只注册 callout + 日志 + 安装脚本）。
+3. 实现 PoC-1：硬编码一个 exe 的 IPv4 bind redirect，抓包验证 TCP+UDP。
+4. 做 PoC-3 实测（一个游戏 + 一个 UWP）决定 MVP 边界。
+5. 再做规则下发/服务/UI 集成。

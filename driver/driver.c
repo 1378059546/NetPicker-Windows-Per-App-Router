@@ -1,0 +1,336 @@
+#include "driver.h"
+
+static UNICODE_STRING g_DeviceName = RTL_CONSTANT_STRING(NETPICKER_WFP_DEVICE_NAME);
+static UNICODE_STRING g_DosName = RTL_CONSTANT_STRING(NETPICKER_WFP_DOS_NAME);
+
+static NTSTATUS NpCreateControlDevice(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE* DeviceOut, _Out_ PNP_DEVICE_CONTEXT* CtxOut)
+{
+    NTSTATUS status;
+    PWDFDEVICE_INIT init = NULL;
+    WDFDEVICE device = NULL;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    PNP_DEVICE_CONTEXT ctx;
+    WDF_IO_QUEUE_CONFIG qcfg;
+    WDFQUEUE queue = NULL;
+
+    *DeviceOut = NULL;
+    *CtxOut = NULL;
+
+    init = WdfControlDeviceInitAllocate(Driver, &SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_R_RES_R);
+    if (!init) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    WdfDeviceInitSetDeviceType(init, FILE_DEVICE_NETWORK);
+    WdfDeviceInitSetExclusive(init, FALSE);
+
+    status = WdfDeviceInitAssignName(init, &g_DeviceName);
+    if (!NT_SUCCESS(status)) {
+        WdfDeviceInitFree(init);
+        return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, NP_DEVICE_CONTEXT);
+    attrs.EvtCleanupCallback = NpEvtDeviceCleanup;
+    status = WdfDeviceCreate(&init, &attrs, &device);
+    if (!NT_SUCCESS(status)) {
+        /* init freed by WDF on failure */
+        return status;
+    }
+
+    ctx = NpGetDeviceContext(device);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->WdfDevice = device;
+    ctx->HardcodedEnabled = FALSE;
+    {
+        WDF_OBJECT_ATTRIBUTES lockAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+        lockAttrs.ParentObject = device;
+        status = WdfSpinLockCreate(&lockAttrs, &ctx->RuleLock);
+        if (!NT_SUCCESS(status)) {
+            WdfObjectDelete(device);
+            return status;
+        }
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
+    qcfg.EvtIoDeviceControl = NpEvtIoDeviceControl;
+    status = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &queue);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(device);
+        return status;
+    }
+
+    status = WdfDeviceCreateSymbolicLink(device, &g_DosName);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(device);
+        return status;
+    }
+
+    WdfControlFinishInitializing(device);
+    *DeviceOut = device;
+    *CtxOut = ctx;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+{
+    WDF_DRIVER_CONFIG config;
+    NTSTATUS status;
+    WDFDRIVER driver = NULL;
+    WDFDEVICE controlDevice = NULL;
+    PNP_DEVICE_CONTEXT ctx = NULL;
+
+    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: DriverEntry\n"));
+    WDF_DRIVER_CONFIG_INIT(&config, NULL);
+    config.EvtDriverUnload = NpEvtDriverUnload;
+    config.DriverInitFlags |= WdfDriverInitNonPnpDriver;
+
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
+    if (!NT_SUCCESS(status)) {
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "NetPickerWfp: WdfDriverCreate failed 0x%x\n", status));
+        return status;
+    }
+
+    status = NpCreateControlDevice(driver, &controlDevice, &ctx);
+    if (!NT_SUCCESS(status)) {
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "NetPickerWfp: control device create failed 0x%x\n", status));
+        return status;
+    }
+
+    status = NpWfpRegister(ctx, WdfDeviceWdmGetDeviceObject(controlDevice));
+    if (!NT_SUCCESS(status)) {
+        /* Keep device up for diagnostics. */
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "NetPickerWfp: WFP register failed 0x%x (device remains for diagnostics)\n", status));
+        status = STATUS_SUCCESS;
+    }
+
+    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: DriverEntry complete\n"));
+    return status;
+}
+
+NTSTATUS NpEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
+{
+    NTSTATUS status;
+    WDFDEVICE device = NULL;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    PNP_DEVICE_CONTEXT ctx;
+    WDF_IO_QUEUE_CONFIG qcfg;
+    WDFQUEUE queue = NULL;
+
+    UNREFERENCED_PARAMETER(Driver);
+    WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_NETWORK);
+    WdfDeviceInitSetExclusive(DeviceInit, FALSE);
+
+    status = WdfDeviceInitAssignName(DeviceInit, &g_DeviceName);
+    if (!NT_SUCCESS(status)) {
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "NetPickerWfp: AssignName failed 0x%x\n", status));
+        return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, NP_DEVICE_CONTEXT);
+    attrs.EvtCleanupCallback = NpEvtDeviceCleanup;
+    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ctx = NpGetDeviceContext(device);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->WdfDevice = device;
+    ctx->HardcodedEnabled = FALSE; /* PoC-1 will toggle via IOCTL/config */
+    {
+        WDF_OBJECT_ATTRIBUTES lockAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+        lockAttrs.ParentObject = device;
+        status = WdfSpinLockCreate(&lockAttrs, &ctx->RuleLock);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
+    qcfg.EvtIoDeviceControl = NpEvtIoDeviceControl;
+    status = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &queue);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = WdfDeviceCreateSymbolicLink(device, &g_DosName);
+    if (!NT_SUCCESS(status)) {
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "NetPickerWfp: Symlink failed 0x%x\n", status));
+        return status;
+    }
+
+    status = NpWfpRegister(ctx, WdfDeviceWdmGetDeviceObject(device));
+    if (!NT_SUCCESS(status)) {
+        /* PoC-0: keep device up for IOCTL/status even if WFP registration fails (e.g. BFE not ready). */
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "NetPickerWfp: WFP register failed 0x%x (device remains for diagnostics)\n", status));
+        status = STATUS_SUCCESS;
+    }
+
+    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: device added\n"));
+    return status;
+}
+
+VOID NpEvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: DriverUnload\n"));
+}
+
+VOID NpEvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    WDFDEVICE device = (WDFDEVICE)Object;
+    PNP_DEVICE_CONTEXT ctx = NpGetDeviceContext(device);
+    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: device cleanup\n"));
+    NpWfpUnregister(ctx);
+}
+
+VOID NpEvtIoDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    size_t bytes = 0;
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PNP_DEVICE_CONTEXT ctx = NpGetDeviceContext(device);
+
+    UNREFERENCED_PARAMETER(InputBufferLength);
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+
+    switch (IoControlCode) {
+    case IOCTL_NETPICKER_GET_VERSION: {
+        PNETPICKER_VERSION out = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID*)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            out->structSize = sizeof(*out);
+            out->version = NETPICKER_WFP_VERSION;
+            bytes = sizeof(*out);
+        }
+        break;
+    }
+    case IOCTL_NETPICKER_GET_STATUS: {
+        PNETPICKER_STATUS out = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID*)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(out, sizeof(*out));
+            out->structSize = sizeof(*out);
+            out->driverVersion = NETPICKER_WFP_VERSION;
+            out->rulesLoaded = (UINT32)ctx->RulesLoaded;
+            out->bfeReady = (UINT32)ctx->BfeReady;
+            out->bindRedirectV4Hits = (UINT64)ctx->BindRedirectV4Hits;
+            out->bindRedirectV6Hits = (UINT64)ctx->BindRedirectV6Hits;
+            out->authConnectV4Hits = (UINT64)ctx->AuthConnectV4Hits;
+            out->authConnectV6Hits = (UINT64)ctx->AuthConnectV6Hits;
+            out->packetsRewritten = (UINT64)ctx->PacketsRewritten;
+            out->packetsBlocked = (UINT64)ctx->PacketsBlocked;
+            bytes = sizeof(*out);
+        }
+        break;
+    }
+    case IOCTL_NETPICKER_SET_RULES: {
+        PNETPICKER_RULE_SET_V1 in = NULL;
+        size_t inLen = 0;
+        UINT32 i;
+        UINT32 maxCount;
+        PNETPICKER_RULE_V1 rules;
+
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, &inLen);
+        if (!NT_SUCCESS(status)) break;
+        if (in->structSize < sizeof(*in) || in->version != NETPICKER_WFP_VERSION) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        maxCount = (UINT32)((inLen - sizeof(*in)) / sizeof(NETPICKER_RULE_V1));
+        if (in->ruleCount > maxCount || in->ruleCount > NETPICKER_MAX_RULES) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        rules = (PNETPICKER_RULE_V1)((PUCHAR)in + sizeof(*in));
+
+        WdfSpinLockAcquire(ctx->RuleLock);
+        RtlZeroMemory(ctx->Rules, sizeof(ctx->Rules));
+        ctx->RuleCount = 0;
+        for (i = 0; i < in->ruleCount; i++) {
+            if (rules[i].structSize != sizeof(NETPICKER_RULE_V1)) continue;
+            if (rules[i].matchType != NETPICKER_MATCH_EXE_PATH) continue; /* PoC-2: exe path/name only */
+            ctx->Rules[ctx->RuleCount].enabled = rules[i].enabled;
+            ctx->Rules[ctx->RuleCount].matchType = rules[i].matchType;
+            ctx->Rules[ctx->RuleCount].mode = rules[i].mode;
+            ctx->Rules[ctx->RuleCount].protocols = rules[i].protocols;
+            ctx->Rules[ctx->RuleCount].ipVersion = rules[i].ipVersion;
+            ctx->Rules[ctx->RuleCount].ifLuid = rules[i].ifLuid;
+            ctx->Rules[ctx->RuleCount].v4Addr = rules[i].v4Addr;
+            RtlCopyMemory(ctx->Rules[ctx->RuleCount].v6Addr, rules[i].v6Addr, 16);
+            RtlCopyMemory(ctx->Rules[ctx->RuleCount].appPath, rules[i].appPath, sizeof(ctx->Rules[ctx->RuleCount].appPath));
+            ctx->RuleCount++;
+        }
+        WdfSpinLockRelease(ctx->RuleLock);
+
+        InterlockedExchange(&ctx->RulesLoaded, ctx->RuleCount > 0 ? 1 : 0);
+        status = STATUS_SUCCESS;
+        bytes = 0;
+        break;
+    }
+    case IOCTL_NETPICKER_CLEAR_RULES:
+        WdfSpinLockAcquire(ctx->RuleLock);
+        RtlZeroMemory(ctx->Rules, sizeof(ctx->Rules));
+        ctx->RuleCount = 0;
+        WdfSpinLockRelease(ctx->RuleLock);
+        ctx->HardcodedEnabled = FALSE;
+        ctx->HardcodedV4Addr = 0;
+        ctx->HardcodedAppPath[0] = 0;
+        InterlockedExchange(&ctx->RulesLoaded, 0);
+        status = STATUS_SUCCESS;
+        bytes = 0;
+        break;
+    case IOCTL_NETPICKER_SET_TARGET_V4: {
+        /* PoC-1: hardcoded single-target config (see NETPICKER_TARGET_V4). */
+        PNETPICKER_TARGET_V4 in = NULL;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (NT_SUCCESS(status)) {
+            size_t nameLen = 0;
+            if (in->structSize < sizeof(*in) || !in->enabled || in->v4Addr == 0) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            while (nameLen < NETPICKER_MAX_APP_NAME_CHARS - 1 && in->appFileName[nameLen] != 0) {
+                nameLen++;
+            }
+            if (nameLen == 0) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            ctx->HardcodedV4Addr = in->v4Addr;
+            RtlZeroMemory(ctx->HardcodedAppPath, sizeof(ctx->HardcodedAppPath));
+            RtlCopyMemory(ctx->HardcodedAppPath, in->appFileName,
+                          (nameLen + 1) * sizeof(WCHAR));
+            ctx->HardcodedEnabled = TRUE;
+            InterlockedExchange(&ctx->RulesLoaded, 1);
+            KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                "NetPickerWfp: target set, addr=0x%08x app=%.*ls\n",
+                in->v4Addr, (int)nameLen, in->appFileName));
+        }
+        break;
+    }
+    case IOCTL_NETPICKER_CLEAR_TARGET:
+        ctx->HardcodedEnabled = FALSE;
+        ctx->HardcodedV4Addr = 0;
+        ctx->HardcodedAppPath[0] = 0;
+        InterlockedExchange(&ctx->RulesLoaded, 0);
+        status = STATUS_SUCCESS;
+        break;
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL) {
+        KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL, "NetPickerWfp: IOCTL 0x%x failed 0x%x\n", IoControlCode, status));
+    }
+    WdfRequestCompleteWithInformation(Request, status, bytes);
+}
