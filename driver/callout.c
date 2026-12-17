@@ -93,11 +93,15 @@ static BOOLEAN NpMatchRuleApp(_In_ PCUNICODE_STRING RuleApp, _In_ PCUNICODE_STRI
         return RtlEqualUnicodeString(&fileName, &rule, TRUE) ? TRUE : FALSE;
     }
 
-    /* Full path: exact match, or suffix match (handles C:\... vs \device\harddiskvolume...\...) */
+    /* Full path: exact match, or suffix match (handles C:\... vs \device\harddiskvolume...\...). */
     if (RtlEqualUnicodeString(AppPath, &rule, TRUE)) return TRUE;
     if (NpUnicodeEndsWithInsensitive(AppPath, &rule)) return TRUE;
-    /* Also compare filename as convenience when caller passes full path. */
-    {
+    /* Kernel ALE app id may use an NT device path (\Device\HarddiskVolumeN\...).
+     * Only in that case fall back to the file name; a regular DOS/UNC path must
+     * match the rule path so two different apps with the same exe name never
+     * inherit each other's rule. */
+    if (AppPath->Length >= sizeof(WCHAR) && AppPath->Buffer[0] == L'\\' &&
+        (AppPath->Length < 2 * sizeof(WCHAR) || AppPath->Buffer[1] != L'\\')) {
         UNICODE_STRING ruleFile;
         NpGetFileName(&rule, &ruleFile);
         if (ruleFile.Length > 0 && RtlEqualUnicodeString(&fileName, &ruleFile, TRUE)) return TRUE;
@@ -122,8 +126,10 @@ static BOOLEAN NpMatchAppFileName(
 
 /* PoC-3: rule match result (target + whether explicit binds may be rewritten). */
 typedef struct _NP_RULE_MATCH {
-    UINT32 v4Addr; /* network byte order */
+    UINT32 v4Addr; /* network byte order; 0 = no IPv4 target for this rule */
     UINT32 mode;   /* NETPICKER_RULE_MODE */
+    UINT32 cutoff; /* NETPICKER_CUTOFF_* mask for unavailable families */
+    UINT64 ifLuid; /* target interface LUID from the rule */
 } NP_RULE_MATCH;
 
 static BOOLEAN NpMatchAnyRuleV4(
@@ -138,6 +144,8 @@ static BOOLEAN NpMatchAnyRuleV4(
 
     Match->v4Addr = 0;
     Match->mode = NETPICKER_RULE_MODE_COMPAT;
+    Match->cutoff = 0;
+    Match->ifLuid = 0;
 
     if (!NpGetAppPathFromValue(AppIdValue, &appPath)) {
         /* still allow "*" fallback on hardcoded rule if app id missing */
@@ -150,7 +158,9 @@ static BOOLEAN NpMatchAnyRuleV4(
         UNICODE_STRING ruleApp;
         UINT32 protoMask = 0;
         if (!r->enabled) continue;
-        if (r->ipVersion != 0 && (r->ipVersion & 0x1) == 0) continue; /* wants v4 */
+        /* Family coverage is decided by the target address below: a rule that
+         * only has an IPv6 target blocks IPv4 for that app (fail closed) so a
+         * bound application can never leak through another NIC. */
         if (r->protocols != 0) {
             protoMask = r->protocols;
             if (Proto == IPPROTO_TCP && !(protoMask & 0x1)) continue;
@@ -159,9 +169,10 @@ static BOOLEAN NpMatchAnyRuleV4(
         }
         RtlInitUnicodeString(&ruleApp, r->appPath);
         if (!NpMatchRuleApp(&ruleApp, &appPath)) continue;
-        if (r->v4Addr == 0) continue;
         Match->v4Addr = r->v4Addr;
         Match->mode = r->mode;
+        Match->cutoff = r->cutoff;
+        Match->ifLuid = r->ifLuid;
         matched = TRUE;
         break;
     }
@@ -177,11 +188,13 @@ static BOOLEAN NpMatchAnyRuleV4(
         if (target.Length == sizeof(WCHAR) && target.Buffer[0] == L'*') {
             Match->v4Addr = Ctx->HardcodedV4Addr;
             Match->mode = NETPICKER_RULE_MODE_COMPAT;
+            Match->cutoff = 0;
             return TRUE;
         }
         if (appPath.Length > 0 && NpMatchRuleApp(&target, &appPath)) {
             Match->v4Addr = Ctx->HardcodedV4Addr;
             Match->mode = NETPICKER_RULE_MODE_COMPAT;
+            Match->cutoff = 0;
             return TRUE;
         }
     }
@@ -190,8 +203,10 @@ static BOOLEAN NpMatchAnyRuleV4(
 
 /* PoC-3 IPv6: rule match result. */
 typedef struct _NP_RULE_MATCH_V6 {
-    UINT8  v6Addr[16]; /* network byte order */
+    UINT8  v6Addr[16]; /* network byte order; all zero = no IPv6 target */
     UINT32 mode;       /* NETPICKER_RULE_MODE */
+    UINT32 cutoff;     /* NETPICKER_CUTOFF_* mask for unavailable families */
+    UINT64 ifLuid;     /* target interface LUID from the rule */
 } NP_RULE_MATCH_V6;
 
 static BOOLEAN NpIsZeroV6(_In_ const UINT8* Addr)
@@ -246,7 +261,6 @@ static BOOLEAN NpMatchAnyRuleV6(
         UNICODE_STRING ruleApp;
         UINT32 protoMask = 0;
         if (!r->enabled) continue;
-        if (r->ipVersion != 0 && (r->ipVersion & 0x2) == 0) continue; /* wants v6 */
         if (r->protocols != 0) {
             protoMask = r->protocols;
             if (Proto == IPPROTO_TCP && !(protoMask & 0x1)) continue;
@@ -255,9 +269,10 @@ static BOOLEAN NpMatchAnyRuleV6(
         }
         RtlInitUnicodeString(&ruleApp, r->appPath);
         if (!NpMatchRuleApp(&ruleApp, &appPath)) continue;
-        if (NpIsZeroV6(r->v6Addr)) continue;
         RtlCopyMemory(Match->v6Addr, r->v6Addr, 16);
         Match->mode = r->mode;
+        Match->cutoff = r->cutoff;
+        Match->ifLuid = r->ifLuid;
         matched = TRUE;
         break;
     }
@@ -276,6 +291,17 @@ static BOOLEAN NpIsRewritableExplicitV4(_In_ UINT32 AddrNbo)
     if (a == 0xFFFFFFFFUL) return FALSE;                  /* limited broadcast */
     if ((a & 0xFFFF0000UL) == 0xA9FE0000UL) return FALSE; /* 169.254.0.0/16 link-local */
     return TRUE;
+}
+
+/* Fail closed: a bound application must never silently egress through another
+ * NIC. When the target NIC is unavailable (cutoff) or the rule has no address
+ * for this family, the flow is blocked at ALE_AUTH_CONNECT (the redirect layers
+ * cannot block, so they simply skip the rewrite). */
+static VOID NpBlockFlow(_In_ PNP_DEVICE_CONTEXT Ctx, _Inout_ FWPS_CLASSIFY_OUT0* ClassifyOut)
+{
+    ClassifyOut->actionType = FWP_ACTION_BLOCK;
+    ClassifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+    InterlockedIncrement64(&Ctx->PacketsBlocked);
 }
 
 static VOID NpTryRewriteBindV4(
@@ -318,6 +344,16 @@ static VOID NpTryRewriteBindV4(
     bindRequest = (FWPS_BIND_REQUEST0*)LayerData;
     sa = (SOCKADDR_IN*)&bindRequest->localAddressAndPort;
     if (sa->sin_family != AF_INET) {
+        return;
+    }
+    /* Loopback binds are local-only and must never be touched. */
+    if (NpIsLoopbackV4(sa->sin_addr.S_un.S_addr)) {
+        return;
+    }
+    /* Fail closed: no IPv4 target or the target NIC is down -> leave the bind
+     * untouched. Redirect layers cannot block a flow; the ALE_AUTH_CONNECT
+     * callout blocks it before any packet is sent. */
+    if ((match.cutoff & NETPICKER_CUTOFF_V4) || match.v4Addr == 0) {
         return;
     }
     if (sa->sin_addr.S_un.S_addr != 0) {
@@ -407,9 +443,6 @@ static VOID NpTryRewriteConnectV4(
     if (sa->sin_family != AF_INET) {
         return;
     }
-    if (sa->sin_addr.S_un.S_addr == match.v4Addr) {
-        return;
-    }
     /* Never rewrite loopback flows. libcurl's threaded resolver builds a
      * 127.0.0.1 TCP socketpair for wakeups; changing the source address makes
      * that socketpair fail and surfaces as "getaddrinfo() thread failed to
@@ -418,6 +451,18 @@ static VOID NpTryRewriteConnectV4(
      * remoteAddressAndPort is not populated at this layer. */
     if (NpIsLoopbackV4(InFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_LOCAL_ADDRESS].value.uint32) ||
         NpIsLoopbackV4(InFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_ADDRESS].value.uint32)) {
+        return;
+    }
+
+    /* Fail closed first: no IPv4 target or the target NIC is down -> do not
+     * rewrite. This must run before the "already on target" shortcut below;
+     * the ALE_AUTH_CONNECT callout performs the actual block (redirect layers
+     * cannot block). */
+    if ((match.cutoff & NETPICKER_CUTOFF_V4) || match.v4Addr == 0) {
+        return;
+    }
+
+    if (sa->sin_addr.S_un.S_addr == match.v4Addr) {
         return;
     }
 
@@ -506,6 +551,14 @@ static VOID NpTryRewriteBindV6(
     if (sa->sin6_family != AF_INET6) {
         return;
     }
+    if (NpIsLoopbackV6Bytes(sa->sin6_addr.u.Byte)) {
+        return;
+    }
+    /* Fail closed: no IPv6 target or the target NIC is down -> leave the bind
+     * untouched; ALE_AUTH_CONNECT_V6 blocks the flow. */
+    if ((match.cutoff & NETPICKER_CUTOFF_V6) || NpIsZeroV6(match.v6Addr)) {
+        return;
+    }
     if (!NpIsZeroV6(sa->sin6_addr.u.Byte)) {
         if (match.mode != NETPICKER_RULE_MODE_STRICT) return;
         if (!NpIsRewritableExplicitV6(sa->sin6_addr.u.Byte)) return;
@@ -583,14 +636,24 @@ static VOID NpTryRewriteConnectV6(
     if (sa->sin6_family != AF_INET6) {
         return;
     }
-    if (RtlEqualMemory(sa->sin6_addr.u.Byte, match.v6Addr, 16)) {
-        return;
-    }
     /* Skip loopback (::1 and v4-mapped 127.0.0.0/8): rewriting the source of a
      * local flow breaks in-process socketpairs (libcurl resolver) and cannot
      * select a NIC. See NpTryRewriteConnectV4. */
     if (NpIsLoopbackV6Bytes(InFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16) ||
         NpIsLoopbackV6Bytes(InFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16)) {
+        return;
+    }
+
+    /* Fail closed first: no IPv6 target (e.g. an IPv4-only rule) or the target
+     * NIC is down -> do not rewrite. This must run before the "already on
+     * target" shortcut below; ALE_AUTH_CONNECT_V6 performs the actual block
+     * (this is what stops e.g. TIM from reconnecting over IPv6 while its NIC
+     * is gone). */
+    if ((match.cutoff & NETPICKER_CUTOFF_V6) || NpIsZeroV6(match.v6Addr)) {
+        return;
+    }
+
+    if (RtlEqualMemory(sa->sin6_addr.u.Byte, match.v6Addr, 16)) {
         return;
     }
 
@@ -641,8 +704,9 @@ static VOID NTAPI NpClassifyV4(    _In_ const FWPS_INCOMING_VALUES0* InFixedValu
         NpTryRewriteBindV4(ctx, InFixedValues, LayerData, ClassifyContext, Filter, ClassifyOut);
     }
 
-    /* Never block: fail-open. */
-    if (ClassifyOut) {
+    /* Respect a fail-closed (block) decision from the rewrite helpers. */
+    if (ClassifyOut && ClassifyOut->actionType != FWP_ACTION_BLOCK &&
+        (ClassifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) {
         ClassifyOut->actionType = FWP_ACTION_PERMIT;
         if (Filter && (Filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)) {
             ClassifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
@@ -668,7 +732,8 @@ static VOID NTAPI NpClassifyConnectV4(
         NpTryRewriteConnectV4(ctx, InFixedValues, LayerData, ClassifyContext, Filter, ClassifyOut);
     }
 
-    if (ClassifyOut) {
+    if (ClassifyOut && ClassifyOut->actionType != FWP_ACTION_BLOCK &&
+        (ClassifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) {
         ClassifyOut->actionType = FWP_ACTION_PERMIT;
         if (Filter && (Filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)) {
             ClassifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
@@ -694,7 +759,8 @@ static VOID NTAPI NpClassifyV6(
         NpTryRewriteBindV6(ctx, InFixedValues, LayerData, ClassifyContext, Filter, ClassifyOut);
     }
 
-    if (ClassifyOut) {
+    if (ClassifyOut && ClassifyOut->actionType != FWP_ACTION_BLOCK &&
+        (ClassifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) {
         ClassifyOut->actionType = FWP_ACTION_PERMIT;
         if (Filter && (Filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)) {
             ClassifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
@@ -720,11 +786,268 @@ static VOID NTAPI NpClassifyConnectV6(
         NpTryRewriteConnectV6(ctx, InFixedValues, LayerData, ClassifyContext, Filter, ClassifyOut);
     }
 
-    if (ClassifyOut) {
+    if (ClassifyOut && ClassifyOut->actionType != FWP_ACTION_BLOCK &&
+        (ClassifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) {
         ClassifyOut->actionType = FWP_ACTION_PERMIT;
         if (Filter && (Filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)) {
             ClassifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
         }
+    }
+}
+
+/* Fail-closed enforcement at ALE_AUTH_CONNECT.
+ *
+ * ALE_BIND_REDIRECT / ALE_CONNECT_REDIRECT only modify flow properties; WFP
+ * ignores a block returned from those layers. Blocking a flow therefore needs a
+ * callout at ALE_AUTH_CONNECT_V4/V6, which is classified for TCP connect() and
+ * for the first packet of every UDP flow.
+ *
+ * A bound app is blocked when its rule is in cutoff mode (target NIC down) or
+ * when the rule has no target address for this address family (an IPv4-only
+ * rule must not let the app leak over IPv6). Everything else is left to the
+ * next filter (FWP_ACTION_CONTINUE) so Windows Firewall etc. keep working.
+ */
+static VOID NTAPI NpClassifyAuthConnectV4(
+    _In_ const FWPS_INCOMING_VALUES0* InFixedValues,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* InMetaValues,
+    _Inout_opt_ void* LayerData,
+    _In_opt_ const void* ClassifyContext,
+    _In_ const FWPS_FILTER3* Filter,
+    _In_ UINT64 FlowContext,
+    _Inout_ FWPS_CLASSIFY_OUT0* ClassifyOut)
+{
+    PNP_DEVICE_CONTEXT ctx = g_Ctx;
+    NP_RULE_MATCH match;
+    UINT8 proto;
+    UINT32 localAddr, remoteAddr;
+
+    UNREFERENCED_PARAMETER(InMetaValues);
+    UNREFERENCED_PARAMETER(LayerData);
+    UNREFERENCED_PARAMETER(ClassifyContext);
+    UNREFERENCED_PARAMETER(Filter);
+    UNREFERENCED_PARAMETER(FlowContext);
+
+    if (!ctx || !InFixedValues || !ClassifyOut) {
+        return;
+    }
+    proto = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_PROTOCOL].value.uint8;
+    if (!NpMatchAnyRuleV4(ctx,
+            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_ALE_APP_ID].value,
+            proto, &match)) {
+        return;
+    }
+    localAddr = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_LOCAL_ADDRESS].value.uint32;
+    remoteAddr = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_ADDRESS].value.uint32;
+    if (NpIsLoopbackV4(localAddr) || NpIsLoopbackV4(remoteAddr)) {
+        return; /* local IPC is never blocked */
+    }
+    if (ClassifyOut->actionType == FWP_ACTION_BLOCK) {
+        return; /* already blocked */
+    }
+    if ((match.cutoff & NETPICKER_CUTOFF_V4) || match.v4Addr == 0) {
+        NpBlockFlow(ctx, ClassifyOut);
+    }
+}
+
+static VOID NTAPI NpClassifyAuthConnectV6(
+    _In_ const FWPS_INCOMING_VALUES0* InFixedValues,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* InMetaValues,
+    _Inout_opt_ void* LayerData,
+    _In_opt_ const void* ClassifyContext,
+    _In_ const FWPS_FILTER3* Filter,
+    _In_ UINT64 FlowContext,
+    _Inout_ FWPS_CLASSIFY_OUT0* ClassifyOut)
+{
+    PNP_DEVICE_CONTEXT ctx = g_Ctx;
+    NP_RULE_MATCH_V6 match;
+    UINT8 proto;
+
+    UNREFERENCED_PARAMETER(InMetaValues);
+    UNREFERENCED_PARAMETER(LayerData);
+    UNREFERENCED_PARAMETER(ClassifyContext);
+    UNREFERENCED_PARAMETER(Filter);
+    UNREFERENCED_PARAMETER(FlowContext);
+
+    if (!ctx || !InFixedValues || !ClassifyOut) {
+        return;
+    }
+    proto = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_PROTOCOL].value.uint8;
+    if (!NpMatchAnyRuleV6(ctx,
+            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_ALE_APP_ID].value,
+            proto, &match)) {
+        return;
+    }
+    if (NpIsLoopbackV6Bytes(InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16) ||
+        NpIsLoopbackV6Bytes(InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16)) {
+        return; /* local IPC is never blocked */
+    }
+    if (ClassifyOut->actionType == FWP_ACTION_BLOCK) {
+        return; /* already blocked */
+    }
+    if ((match.cutoff & NETPICKER_CUTOFF_V6) || NpIsZeroV6(match.v6Addr)) {
+        NpBlockFlow(ctx, ClassifyOut);
+    }
+}
+
+/* Zero-window leak guard for flows that already exist when the target NIC
+ * drops or its IP changes.
+ *
+ * ALE_AUTH_CONNECT only runs when a flow is created. UDP sockets and
+ * established TCP connections survive a NIC media-disconnect / disable; the
+ * stack then re-routes their packets through the default NIC while keeping
+ * the stale source address. These outbound IP-packet callouts see every
+ * packet after routing: if the packet's source address is a rule's target
+ * address and either (a) that family is cut off (target address unavailable)
+ * or (b) the egress interface is not the rule's target interface (ifLuid),
+ * the packet is dropped. This closes the leak immediately, even before the
+ * user-mode watchdog has pushed an updated cutoff state. */
+static BOOLEAN NpOutboundV4Blocked(
+    _In_ PNP_DEVICE_CONTEXT Ctx,
+    _In_ UINT32 LocalAddrHost,
+    _In_ UINT64 LocalIfLuid)
+{
+    ULONG i;
+    BOOLEAN block = FALSE;
+
+    WdfSpinLockAcquire(Ctx->RuleLock);
+    for (i = 0; i < Ctx->RuleCount && !block; i++) {
+        NP_RULE_ENTRY* r = &Ctx->Rules[i];
+        if (!r->enabled || r->v4Addr == 0) continue;
+        /* WFP fixed-value IPv4 addresses are host byte order; rule.v4Addr is
+         * stored in network byte order. Accept the raw form too so a layer
+         * that exposes network order cannot bypass the guard. */
+        if (LocalAddrHost != RtlUlongByteSwap(r->v4Addr) && LocalAddrHost != r->v4Addr) continue;
+        if (r->cutoff & NETPICKER_CUTOFF_V4) {
+            block = TRUE;
+        } else if (r->ifLuid != 0 && LocalIfLuid != r->ifLuid) {
+            block = TRUE;
+        }
+    }
+    /* Old target addresses of rules whose IP changed: existing sockets bound
+     * to the previous IP are blocked if they egress any other interface. */
+    for (i = 0; i < NETPICKER_MAX_STALE_TARGETS && !block; i++) {
+        NP_STALE_V4* s = &Ctx->StaleV4[i];
+        if (!s->valid || s->v4Addr == 0) continue;
+        if (LocalAddrHost != RtlUlongByteSwap(s->v4Addr) && LocalAddrHost != s->v4Addr) continue;
+        if (s->ifLuid == 0 || LocalIfLuid != s->ifLuid) {
+            block = TRUE;
+        }
+    }
+    WdfSpinLockRelease(Ctx->RuleLock);
+    return block;
+}
+
+static BOOLEAN NpOutboundV6Blocked(
+    _In_ PNP_DEVICE_CONTEXT Ctx,
+    _In_ const UINT8* LocalAddr,
+    _In_ UINT64 LocalIfLuid)
+{
+    ULONG i;
+    BOOLEAN block = FALSE;
+
+    WdfSpinLockAcquire(Ctx->RuleLock);
+    for (i = 0; i < Ctx->RuleCount && !block; i++) {
+        NP_RULE_ENTRY* r = &Ctx->Rules[i];
+        if (!r->enabled || NpIsZeroV6(r->v6Addr)) continue;
+        if (!RtlEqualMemory(LocalAddr, r->v6Addr, 16)) continue;
+        if (r->cutoff & NETPICKER_CUTOFF_V6) {
+            block = TRUE;
+        } else if (r->ifLuid != 0 && LocalIfLuid != r->ifLuid) {
+            block = TRUE;
+        }
+    }
+    for (i = 0; i < NETPICKER_MAX_STALE_TARGETS && !block; i++) {
+        NP_STALE_V6* s = &Ctx->StaleV6[i];
+        if (!s->valid) continue;
+        if (!RtlEqualMemory(LocalAddr, s->v6Addr, 16)) continue;
+        if (s->ifLuid == 0 || LocalIfLuid != s->ifLuid) {
+            block = TRUE;
+        }
+    }
+    WdfSpinLockRelease(Ctx->RuleLock);
+    return block;
+}
+
+static VOID NTAPI NpClassifyOutboundV4(
+    _In_ const FWPS_INCOMING_VALUES0* InFixedValues,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* InMetaValues,
+    _Inout_opt_ void* LayerData,
+    _In_opt_ const void* ClassifyContext,
+    _In_ const FWPS_FILTER3* Filter,
+    _In_ UINT64 FlowContext,
+    _Inout_ FWPS_CLASSIFY_OUT0* ClassifyOut)
+{
+    PNP_DEVICE_CONTEXT ctx = g_Ctx;
+    UINT32 localAddr, remoteAddr;
+    UINT64 luid = 0;
+
+    UNREFERENCED_PARAMETER(InMetaValues);
+    UNREFERENCED_PARAMETER(LayerData);
+    UNREFERENCED_PARAMETER(ClassifyContext);
+    UNREFERENCED_PARAMETER(FlowContext);
+
+    if (!ctx || !InFixedValues || !ClassifyOut) return;
+    if (!(ClassifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) return;
+    if (ClassifyOut->actionType == FWP_ACTION_BLOCK) return;
+
+    localAddr = InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V4_IP_LOCAL_ADDRESS].value.uint32;
+    remoteAddr = InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V4_IP_REMOTE_ADDRESS].value.uint32;
+    /* Never interfere with loopback or local self-connect. */
+    if (NpIsLoopbackV4(localAddr) || NpIsLoopbackV4(remoteAddr) || localAddr == remoteAddr) goto permit;
+    if (InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V4_IP_LOCAL_INTERFACE].value.uint64) {
+        luid = *InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V4_IP_LOCAL_INTERFACE].value.uint64;
+    }
+    if (NpOutboundV4Blocked(ctx, localAddr, luid)) {
+        NpBlockFlow(ctx, ClassifyOut);
+        return;
+    }
+
+permit:
+    ClassifyOut->actionType = FWP_ACTION_PERMIT;
+    if (Filter && (Filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)) {
+        ClassifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
+    }
+}
+
+static VOID NTAPI NpClassifyOutboundV6(
+    _In_ const FWPS_INCOMING_VALUES0* InFixedValues,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* InMetaValues,
+    _Inout_opt_ void* LayerData,
+    _In_opt_ const void* ClassifyContext,
+    _In_ const FWPS_FILTER3* Filter,
+    _In_ UINT64 FlowContext,
+    _Inout_ FWPS_CLASSIFY_OUT0* ClassifyOut)
+{
+    PNP_DEVICE_CONTEXT ctx = g_Ctx;
+    const UINT8* localAddr;
+    const UINT8* remoteAddr;
+    UINT64 luid = 0;
+
+    UNREFERENCED_PARAMETER(InMetaValues);
+    UNREFERENCED_PARAMETER(LayerData);
+    UNREFERENCED_PARAMETER(ClassifyContext);
+    UNREFERENCED_PARAMETER(FlowContext);
+
+    if (!ctx || !InFixedValues || !ClassifyOut) return;
+    if (!(ClassifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) return;
+    if (ClassifyOut->actionType == FWP_ACTION_BLOCK) return;
+
+    localAddr = InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16;
+    remoteAddr = InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16;
+    if (NpIsLoopbackV6Bytes(localAddr) || NpIsLoopbackV6Bytes(remoteAddr) ||
+        RtlEqualMemory(localAddr, remoteAddr, 16)) goto permit;
+    if (InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V6_IP_LOCAL_INTERFACE].value.uint64) {
+        luid = *InFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V6_IP_LOCAL_INTERFACE].value.uint64;
+    }
+    if (NpOutboundV6Blocked(ctx, localAddr, luid)) {
+        NpBlockFlow(ctx, ClassifyOut);
+        return;
+    }
+
+permit:
+    ClassifyOut->actionType = FWP_ACTION_PERMIT;
+    if (Filter && (Filter->flags & FWPS_FILTER_FLAG_CLEAR_ACTION_RIGHT)) {
+        ClassifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
     }
 }
 
@@ -800,6 +1123,26 @@ NTSTATUS NpWfpRegister(_In_ PNP_DEVICE_CONTEXT Ctx, _In_ PDEVICE_OBJECT DeviceOb
         goto fail;
     }
 
+    status = NpRegisterCallout(DeviceObject, (GUID*)&NETPICKER_CALLOUT_AUTH_CONNECT_V4, &FWPM_LAYER_ALE_AUTH_CONNECT_V4, NpClassifyAuthConnectV4, &Ctx->CalloutIdAuthV4);
+    if (!NT_SUCCESS(status)) {
+        goto fail;
+    }
+
+    status = NpRegisterCallout(DeviceObject, (GUID*)&NETPICKER_CALLOUT_AUTH_CONNECT_V6, &FWPM_LAYER_ALE_AUTH_CONNECT_V6, NpClassifyAuthConnectV6, &Ctx->CalloutIdAuthV6);
+    if (!NT_SUCCESS(status)) {
+        goto fail;
+    }
+
+    status = NpRegisterCallout(DeviceObject, (GUID*)&NETPICKER_CALLOUT_OUTBOUND_GUARD_V4, &FWPM_LAYER_OUTBOUND_IPPACKET_V4, NpClassifyOutboundV4, &Ctx->CalloutIdOutGuardV4);
+    if (!NT_SUCCESS(status)) {
+        goto fail;
+    }
+
+    status = NpRegisterCallout(DeviceObject, (GUID*)&NETPICKER_CALLOUT_OUTBOUND_GUARD_V6, &FWPM_LAYER_OUTBOUND_IPPACKET_V6, NpClassifyOutboundV6, &Ctx->CalloutIdOutGuardV6);
+    if (!NT_SUCCESS(status)) {
+        goto fail;
+    }
+
     InterlockedExchange(&Ctx->BfeReady, 1);
     KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: kernel callouts registered (user-mode must add filters)\n"));
     return STATUS_SUCCESS;
@@ -809,6 +1152,10 @@ fail:
     if (Ctx->CalloutIdV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdV6); Ctx->CalloutIdV6 = 0; }
     if (Ctx->CalloutIdConnectV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdConnectV4); Ctx->CalloutIdConnectV4 = 0; }
     if (Ctx->CalloutIdConnectV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdConnectV6); Ctx->CalloutIdConnectV6 = 0; }
+    if (Ctx->CalloutIdAuthV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdAuthV4); Ctx->CalloutIdAuthV4 = 0; }
+    if (Ctx->CalloutIdAuthV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdAuthV6); Ctx->CalloutIdAuthV6 = 0; }
+    if (Ctx->CalloutIdOutGuardV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV4); Ctx->CalloutIdOutGuardV4 = 0; }
+    if (Ctx->CalloutIdOutGuardV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV6); Ctx->CalloutIdOutGuardV6 = 0; }
     g_Ctx = NULL;
     InterlockedExchange(&Ctx->BfeReady, 0);
     return status;
@@ -822,6 +1169,10 @@ VOID NpWfpUnregister(_In_ PNP_DEVICE_CONTEXT Ctx)
     if (Ctx->CalloutIdV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdV6); Ctx->CalloutIdV6 = 0; }
     if (Ctx->CalloutIdConnectV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdConnectV4); Ctx->CalloutIdConnectV4 = 0; }
     if (Ctx->CalloutIdConnectV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdConnectV6); Ctx->CalloutIdConnectV6 = 0; }
+    if (Ctx->CalloutIdAuthV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdAuthV4); Ctx->CalloutIdAuthV4 = 0; }
+    if (Ctx->CalloutIdAuthV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdAuthV6); Ctx->CalloutIdAuthV6 = 0; }
+    if (Ctx->CalloutIdOutGuardV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV4); Ctx->CalloutIdOutGuardV4 = 0; }
+    if (Ctx->CalloutIdOutGuardV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV6); Ctx->CalloutIdOutGuardV6 = 0; }
     InterlockedExchange(&Ctx->BfeReady, 0);
     g_Ctx = NULL;
 

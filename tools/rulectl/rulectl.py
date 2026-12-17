@@ -33,6 +33,7 @@ from ctypes import wintypes
 import json
 import os
 import sys
+import threading
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -57,7 +58,7 @@ IOCTL_NETPICKER_CLEAR_TARGET = ctl_code(FILE_DEVICE_NETWORK, 0x805, METHOD_BUFFE
 
 NETPICKER_MAX_APP_NAME_CHARS = 64
 NETPICKER_MAX_PATH_CHARS = 520
-NETPICKER_WFP_VERSION = 1
+NETPICKER_WFP_VERSION = 2
 NETPICKER_MATCH_EXE_PATH = 1
 NETPICKER_PROTO_TCP = 0x1
 NETPICKER_PROTO_UDP = 0x2
@@ -65,6 +66,9 @@ NETPICKER_IPV4 = 0x1
 NETPICKER_IPV6 = 0x2
 NETPICKER_MODE_COMPAT = 0
 NETPICKER_MODE_STRICT = 1
+NETPICKER_CUTOFF_V4 = 0x1
+NETPICKER_CUTOFF_V6 = 0x2
+NETPICKER_CUTOFF_ALL = NETPICKER_CUTOFF_V4 | NETPICKER_CUTOFF_V6
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 CreateFileW = kernel32.CreateFileW
@@ -119,6 +123,8 @@ class RuleV1(ctypes.Structure):
         ("v4Addr", wintypes.ULONG),  # network byte order
         ("v6Addr", ctypes.c_ubyte * 16),
         ("appPath", wintypes.WCHAR * NETPICKER_MAX_PATH_CHARS),
+        # 1 = target NIC unavailable -> block the app (fail closed)
+        ("cutoff", wintypes.ULONG),
     ]
 
 
@@ -188,30 +194,40 @@ def _ipv6_to_bytes(ip: str) -> bytes:
 MAX_RULES = 32
 STATE_DIR = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "NetPicker")
 STATE_PATH = os.path.join(STATE_DIR, "rules.json")
+_state_lock = threading.RLock()
+
+
+def state_lock() -> threading.RLock:
+    """Shared lock for read-modify-write cycles on rules.json/settings.json."""
+    return _state_lock
 
 
 def _load_state() -> list[dict]:
-    try:
-        with open(STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        rules = data.get("rules", []) if isinstance(data, dict) else data
-        return [r for r in rules if isinstance(r, dict) and r.get("app")]
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as e:
-        print(f"warning: cannot read {STATE_PATH}: {e}")
-        return []
+    with _state_lock:
+        try:
+            with open(STATE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            rules = data.get("rules", []) if isinstance(data, dict) else data
+            return [r for r in rules if isinstance(r, dict) and r.get("app")]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as e:
+            print(f"warning: cannot read {STATE_PATH}: {e}")
+            return []
 
 
 def _save_state(rules: list[dict]) -> None:
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "rules": rules}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, STATE_PATH)
+    with _state_lock:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "rules": rules}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_PATH)
 
 
 def _normalize_rule(app: str, target: str, proto: str, mode: str) -> dict:
+    # 驱动按 '\\' 识别完整路径；统一分隔符，避免 D:/xxx 被当成文件名
+    app = app.replace("/", "\\")
     proto = proto.lower()
     if proto not in ("tcp", "udp", "both", "any", "tcp+udp"):
         raise SystemExit(f"unknown proto: {proto} (use tcp|udp|both)")
@@ -237,6 +253,23 @@ def _normalize_rule(app: str, target: str, proto: str, mode: str) -> dict:
             "proto": proto, "mode": mode, "enabled": 1}
 
 
+def _rule_cutoff_mask(rule: dict) -> int:
+    """Per-family cutoff mask (bit0=v4, bit1=v6).
+
+    New rules carry explicit cutoff_v4/cutoff_v6 flags so a dual-stack rule
+    whose IPv6 address vanished still has v4 usable. Legacy rules only have
+    the overall cutoff flag (1 = NIC unavailable -> block both families).
+    """
+    if "cutoff_v4" in rule or "cutoff_v6" in rule:
+        mask = 0
+        if rule.get("cutoff_v4"):
+            mask |= NETPICKER_CUTOFF_V4
+        if rule.get("cutoff_v6"):
+            mask |= NETPICKER_CUTOFF_V6
+        return mask
+    return NETPICKER_CUTOFF_ALL if rule.get("cutoff") else 0
+
+
 def _rule_to_struct(rule: dict) -> "RuleV1":
     r = RuleV1()
     r.structSize = ctypes.sizeof(RuleV1)
@@ -244,18 +277,59 @@ def _rule_to_struct(rule: dict) -> "RuleV1":
     r.matchType = NETPICKER_MATCH_EXE_PATH
     r.mode = NETPICKER_MODE_STRICT if rule.get("mode") == "strict" else NETPICKER_MODE_COMPAT
     r.protocols = {"tcp": NETPICKER_PROTO_TCP, "udp": NETPICKER_PROTO_UDP}.get(rule.get("proto"), NETPICKER_PROTO_TCP | NETPICKER_PROTO_UDP)
-    if rule.get("ipv6"):
-        r.ipVersion = NETPICKER_IPV6
-        r.v4Addr = 0
-        v6 = _ipv6_to_bytes(rule["ipv6"])
-        for i in range(16):
-            r.v6Addr[i] = v6[i]
-    else:
-        r.ipVersion = NETPICKER_IPV4
-        r.v4Addr = _ip_to_nbo_u32(rule["ipv4"])
-    r.ifLuid = 0
+    try:
+        r.ifLuid = int(rule.get("ifLuid") or 0) & 0xFFFFFFFFFFFFFFFF
+    except (TypeError, ValueError):
+        r.ifLuid = 0
     r.appPath = rule["app"]
+    r.cutoff = _rule_cutoff_mask(rule)
+
+    # A rule may target both address families of the same NIC (dual-stack). A
+    # rule that fills only one family makes the driver block the other family
+    # for that app (fail closed: no leak through another NIC).
+    v4 = rule.get("ipv4")
+    v6 = rule.get("ipv6")
+    if not v4 and not v6:
+        tgt = str(rule.get("target") or "").strip()
+        if ":" in tgt:
+            v6 = tgt.split("%", 1)[0]
+        elif tgt:
+            v4 = tgt
+    r.ipVersion = 0
+    r.v4Addr = 0
+    if v4:
+        r.ipVersion |= NETPICKER_IPV4
+        r.v4Addr = _ip_to_nbo_u32(v4)
+    if v6:
+        v6b = _ipv6_to_bytes(str(v6).split("%", 1)[0])
+        r.ipVersion |= NETPICKER_IPV6
+        for i in range(16):
+            r.v6Addr[i] = v6b[i]
     return r
+
+
+def rules_signature(rules: list[dict]) -> tuple:
+    """Canonical snapshot signature: any change that affects driver behavior
+    (target, family, cutoff mask, ifLuid, mode, protocols, app) changes it."""
+    sig = []
+    for rule in rules:
+        s = _rule_to_struct(rule)
+        sig.append((
+            s.enabled, s.matchType, s.mode, s.protocols, s.ipVersion,
+            int(s.ifLuid), int(s.v4Addr), bytes(s.v6Addr), str(s.appPath), int(s.cutoff),
+        ))
+    return tuple(sig)
+
+
+def _registry_safe_blob(buf, header_size: int, count: int) -> bytes:
+    """Registry replay must never block an app: clear the per-rule cutoff flag."""
+    data = bytearray(bytes(buf))
+    entry = ctypes.sizeof(RuleV1)
+    tail = ctypes.sizeof(wintypes.ULONG)
+    for i in range(count):
+        off = header_size + i * entry + entry - tail
+        data[off:off + tail] = b"\x00\x00\x00\x00"
+    return bytes(data)
 
 
 def _save_registry_blob(blob: bytes) -> None:
@@ -299,7 +373,7 @@ def _push_rules(rules: list[dict]) -> None:
             raise OSError(ctypes.get_last_error(), "DeviceIoControl(SET_RULES) failed")
     finally:
         CloseHandle(h)
-    _save_registry_blob(bytes(buf))
+    _save_registry_blob(_registry_safe_blob(buf, ctypes.sizeof(hdr), len(structs)))
 
 
 def cmd_add_rule(app: str, target: str, proto: str = "both", mode: str = "strict") -> None:

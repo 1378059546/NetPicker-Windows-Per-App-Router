@@ -16,7 +16,7 @@
 #define NETPICKER_WFP_USER_NAME        L"\\\\.\\NetPickerWfp"
 
 #define NETPICKER_WFP_POOL_TAG         'pPtN' /* NtPp */
-#define NETPICKER_WFP_VERSION          1
+#define NETPICKER_WFP_VERSION          2
 
 /* Callout keys (kernel registers; user-mode filters reference them) */
 DEFINE_GUID(NETPICKER_CALLOUT_BIND_REDIRECT_V4,
@@ -28,6 +28,20 @@ DEFINE_GUID(NETPICKER_CALLOUT_CONNECT_REDIRECT_V4,
     0x8d6f2a10, 0x9f2b, 0x4d2f, 0x9b, 0x1a, 0x02, 0x4c, 0x5d, 0x6e, 0x7f, 0x23);
 DEFINE_GUID(NETPICKER_CALLOUT_CONNECT_REDIRECT_V6,
     0x8d6f2a10, 0x9f2b, 0x4d2f, 0x9b, 0x1a, 0x02, 0x4c, 0x5d, 0x6e, 0x7f, 0x24);
+/* Fail-closed enforcement. The redirect layers cannot block a flow; blocking
+ * is done at ALE_AUTH_CONNECT (TCP connect + first UDP packet). */
+DEFINE_GUID(NETPICKER_CALLOUT_AUTH_CONNECT_V4,
+    0x8d6f2a10, 0x9f2b, 0x4d2f, 0x9b, 0x1a, 0x02, 0x4c, 0x5d, 0x6e, 0x7f, 0x25);
+DEFINE_GUID(NETPICKER_CALLOUT_AUTH_CONNECT_V6,
+    0x8d6f2a10, 0x9f2b, 0x4d2f, 0x9b, 0x1a, 0x02, 0x4c, 0x5d, 0x6e, 0x7f, 0x26);
+/* Kernel-level zero-window guard against already-established flows leaking
+ * through another NIC when the target NIC drops. Outbound IP packet callouts
+ * block packets whose source address is a rule target but whose egress
+ * interface is not the rule's target interface (or whose family is cut off). */
+DEFINE_GUID(NETPICKER_CALLOUT_OUTBOUND_GUARD_V4,
+    0x8d6f2a10, 0x9f2b, 0x4d2f, 0x9b, 0x1a, 0x02, 0x4c, 0x5d, 0x6e, 0x7f, 0x27);
+DEFINE_GUID(NETPICKER_CALLOUT_OUTBOUND_GUARD_V6,
+    0x8d6f2a10, 0x9f2b, 0x4d2f, 0x9b, 0x1a, 0x02, 0x4c, 0x5d, 0x6e, 0x7f, 0x28);
 DEFINE_GUID(NETPICKER_PROVIDER,
     0x8d6f2a10, 0x9f2b, 0x4d2f, 0x9b, 0x1a, 0x02, 0x4c, 0x5d, 0x6e, 0x7f, 0x10);
 
@@ -67,6 +81,13 @@ typedef enum _NETPICKER_MATCH_TYPE {
 
 #define NETPICKER_MAX_PATH_CHARS 520
 
+/* Per-family fail-closed mask stored in NETPICKER_RULE_V1.cutoff.
+ * A rule may have an available IPv4 target while its IPv6 target vanished
+ * (or vice versa); only that family must be blocked. */
+#define NETPICKER_CUTOFF_V4 0x1u
+#define NETPICKER_CUTOFF_V6 0x2u
+#define NETPICKER_CUTOFF_ALL (NETPICKER_CUTOFF_V4 | NETPICKER_CUTOFF_V6)
+
 typedef struct _NETPICKER_RULE_V1 {
     UINT32 structSize;
     UINT32 enabled;
@@ -74,10 +95,16 @@ typedef struct _NETPICKER_RULE_V1 {
     UINT32 mode;           /* NETPICKER_RULE_MODE */
     UINT32 protocols;      /* bit0=tcp, bit1=udp */
     UINT32 ipVersion;      /* bit0=v4, bit1=v6 */
-    UINT64 ifLuid;         /* target interface LUID */
-    UINT32 v4Addr;         /* network byte order */
-    UINT8  v6Addr[16];     /* network byte order */
+    UINT64 ifLuid;         /* target interface LUID (enforced by outbound guard) */
+    UINT32 v4Addr;         /* network byte order (kept even while cut off so the
+                            * outbound guard can recognize stale-source packets) */
+    UINT8  v6Addr[16];     /* network byte order (same) */
     WCHAR  appPath[NETPICKER_MAX_PATH_CHARS]; /* normalized path; UWP PFN reserved */
+    /* Fail-closed mask (NETPICKER_CUTOFF_*): bit set = that family's target is
+     * unavailable, block instead of letting the app fall back to default NIC.
+     * 0 = both families usable; legacy value 1 is treated as V4-only bit, so
+     * user mode always writes NETPICKER_CUTOFF_ALL to block both families. */
+    UINT32 cutoff;
 } NETPICKER_RULE_V1, *PNETPICKER_RULE_V1;
 
 /* (reserved for PoC-2 rule table) */

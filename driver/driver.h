@@ -15,6 +15,23 @@
 #include "..\shared\netpicker_wfp_shared.h"
 
 #define NETPICKER_MAX_RULES 32
+#define NETPICKER_MAX_STALE_TARGETS 16
+
+/* Previously assigned target addresses remembered by the driver when a rule's
+ * target IP changes (DHCP renew, NIC reconnect). Existing sockets keep the old
+ * source address; the outbound guard blocks them while they egress a different
+ * interface instead of letting them leak through the default NIC. */
+typedef struct _NP_STALE_V4 {
+    UINT32 valid;
+    UINT64 ifLuid;
+    UINT32 v4Addr; /* network byte order */
+} NP_STALE_V4, *PNP_STALE_V4;
+
+typedef struct _NP_STALE_V6 {
+    UINT32 valid;
+    UINT64 ifLuid;
+    UINT8  v6Addr[16]; /* network byte order */
+} NP_STALE_V6, *PNP_STALE_V6;
 
 typedef struct _NP_RULE_ENTRY {
     UINT32 enabled;
@@ -26,6 +43,7 @@ typedef struct _NP_RULE_ENTRY {
     UINT32 v4Addr;         /* network byte order */
     UINT8  v6Addr[16];
     WCHAR  appPath[NETPICKER_MAX_PATH_CHARS];
+    UINT32 cutoff;         /* 1 = target NIC unavailable -> block the app */
 } NP_RULE_ENTRY, *PNP_RULE_ENTRY;
 
 typedef struct _NP_DEVICE_CONTEXT {
@@ -38,6 +56,10 @@ typedef struct _NP_DEVICE_CONTEXT {
     UINT32 CalloutIdV6;
     UINT32 CalloutIdConnectV4;
     UINT32 CalloutIdConnectV6;
+    UINT32 CalloutIdAuthV4;
+    UINT32 CalloutIdAuthV6;
+    UINT32 CalloutIdOutGuardV4;
+    UINT32 CalloutIdOutGuardV6;
     UINT64 FilterIdV4;
     UINT64 FilterIdV6;
 
@@ -60,6 +82,12 @@ typedef struct _NP_DEVICE_CONTEXT {
     WDFSPINLOCK RuleLock;
     ULONG RuleCount;
     NP_RULE_ENTRY Rules[NETPICKER_MAX_RULES];
+    ULONG StaleV4Count;
+    ULONG StaleV4Next; /* ring insertion index */
+    NP_STALE_V4 StaleV4[NETPICKER_MAX_STALE_TARGETS];
+    ULONG StaleV6Count;
+    ULONG StaleV6Next;
+    NP_STALE_V6 StaleV6[NETPICKER_MAX_STALE_TARGETS];
 } NP_DEVICE_CONTEXT, *PNP_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NP_DEVICE_CONTEXT, NpGetDeviceContext);

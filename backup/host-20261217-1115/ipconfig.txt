@@ -1,0 +1,9 @@
+﻿
+InterfaceAlias              InterfaceIndex IPAddress       PrefixLength
+--------------              -------------- ---------       ------------
+vEthernet (Default Switch)              30 172.24.96.1               20
+以太网 2                                   25 192.168.100.100           24
+以太网                                     12 192.168.2.47              24
+Loopback Pseudo-Interface 1              1 127.0.0.1                  8
+
+

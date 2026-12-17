@@ -1,9 +1,10 @@
 # NetPicker WFP 兼容性矩阵（PoC-3）
 
-> 状态：PoC-1/PoC-2/PoC-3 已闭环（显式 bind strict、TCP connect 重定向、IPv6 改写、服务化自启动）；游戏/UWP 仍待补齐。  
-> 测试日期：2026-12-12（本机）、2026-12-14（Hyper-V VM）  
+> 状态：PoC-1/PoC-2/PoC-3 已闭环（显式 bind strict、TCP connect 重定向、IPv6 改写、服务化自启动）；2026-12-17 新增 **ALE_AUTH_CONNECT 层 fail-closed 阻断 + 内核出站守卫（零看门狗窗口）+ 旧目标地址阻断 + 每地址族 cutoff + GUI 180ms 看门狗 + 托盘驻留/开机自启/.lnk 解析**，已在隔离 VM 与宿主机验证；UWP/AppContainer 仍待补齐。  
+> 测试日期：2026-12-12（本机）、2026-12-14（Hyper-V VM）、2026-12-17（Hyper-V VM + 宿主机）  
 > 环境：Windows x64，testsigning on，BFE running，WDK 10.0.19041 + VS2019 BuildTools  
-> 驱动：`build/poc0/NetPickerWfp.sys`（KMDF control device `\\.\NetPickerWfp`）  
+> 驱动：`build/poc0/NetPickerWfp.sys`（KMDF control device `\\.\NetPickerWfp`，`driverVersion=2`）  
+> WFP 对象：1 provider + 1 sublayer + **8 callout + 8 filter**（BindRedirect V4/V6、ConnectRedirect V4/V6、AuthConnect V4/V6、OutboundGuard V4/V6）  
 > Filter 注入：`tools/rulectl/wfp_setup.exe install-service`（`NetPickerWfpAgent`，自动启动，随 BFE 重启自愈）或 `wfp_setup.exe add --wait`（动态会话）
 
 ## 已验证证据
@@ -130,12 +131,100 @@
 
 修复后回归：`curl.exe` 在 `tcp → 本机 IP` 规则下 `http=200`；坏规则下 DNS 正常、TCP 连接失败（exit 7，不再误报 DNS）；`127.0.0.1` / `::1` 连接在坏规则下仍可用；15 并发 TCP 连接全部成功；UDP wildcard bind 改写与 v6 bind/connect 语义不变。
 
+### Fail-closed 阻断 + GUI 生命周期验证（2026-12-17，VM）
+
+环境：Hyper-V Gen1 `NetPickerTest-Gen1`，Windows 10 22H2（10.0.19045），4 vCPU / 2GB，Default Switch（guest `172.24.106.146`，网关 `172.24.96.1`），testsigning on；全部操作经 PowerShell Direct 在 guest 内执行，**不改本机配置**。
+
+本轮驱动/工具变更：
+- `ALE_BIND_REDIRECT` / `ALE_CONNECT_REDIRECT` 层**无法阻断流**（返回 BLOCK 会被 WFP 忽略），改为只做改写；当规则 `cutoff=1` 或规则缺少当前地址族目标时，改写函数直接跳过。
+- 新增 `ALE_AUTH_CONNECT_V4/V6` callout（专用阻止层）：仅当 `AppID` 命中规则且（`cutoff=1` 或该地址族无目标地址）时写 `FWP_ACTION_BLOCK` 并累加 `packetsBlocked`；其他流保持 `actionType` 不变（`FWP_ACTION_CONTINUE`），不影响 Windows 防火墙等其它过滤；loopback（`127/8`、`::1`、`::ffff:127/8`）永不阻断。
+- 规则结构支持双栈目标（`ipVersion` 位掩码 + 同时填 `v4Addr`/`v6Addr`）；GUI 创建规则时若所选网卡有全局 IPv6 则一并填入，否则另一族由驱动按 fail-closed 阻断。
+- GUI 修复：`refresh_all` 末尾启动 `_schedule()` 每秒 `_tick`（此前定时器从未启动，实时监控和 cutoff 同步都不刷新）；`_tick` 各步骤独立 try/except + `%ProgramData%\NetPicker\gui.log` 记录；`_sync_cutoff` 按 `(app, cutoff)` 快照去重并在下发失败时下一轮重试。
+- Agent 修复：注册表规则回放在开机早期驱动设备未就绪时会失败且不再重试；`wfp_setup.c` 改为回放未成功前每 2s 重试，成功后恢复 15s 巡检。
+
+| 场景 | 规则/操作 | 结果 | 证据（VM） |
+|---|---|---|---|
+| TCP 阻断 | `curl.exe → 172.24.106.146 cutoff=1`，访问 `http://223.5.5.5/` | PASS | curl `exit=7`；`packetsBlocked` 0→1 |
+| 阻断解除 | 同规则 `cutoff=0` | PASS | curl `http exit=0 http=404`（`223.5.5.5` 返回 404 页面）；`packetsBlocked` 不增 |
+| UDP 阻断 | `python.exe → 172.24.106.146 cutoff=1`，UDP/TCP 探测 `223.5.5.5` | PASS | TCP `PermissionError 10013`（WSAEACCES）；UDP 无响应超时；`packetsBlocked` 累计 +2；`cutoff=0` 时 TCP OK、UDP DNS 收到 93 字节 |
+| 未绑定应用 | `curl.exe` 被阻断时运行复制体 `curl2.exe` | PASS | `curl2` 仍 `exit=0 http=404`，逐应用生效 |
+| loopback 豁免 | `curl.exe` 规则 `cutoff=1`，访问本机 `http://127.0.0.1:8765/` | PASS | `http=200`，本地 IPC 不受影响 |
+| 防火墙共存 | Windows 防火墙出站阻断 `223.5.5.5` + NetPicker `cutoff=0` 规则 | PASS | 防火墙阻断保持（curl `exit=7`）；其它 IP `223.6.6.6` 正常；删除防火墙规则后 curl 恢复 |
+| IPv6 fail-closed（v4-only 规则） | 临时给 VM 网卡加 `2001:db8::10/64`；`python.exe` 仅 v4 目标 `cutoff=0` | PASS | IPv6 TCP connect 立即 `PermissionError 10013`；IPv6 UDP echo 无响应；`packetsBlocked` 增长 |
+| IPv6 双栈放行/阻断 | 同应用规则同时带 v4 `172.24.106.146` + v6 `2001:db8::10` | PASS | `cutoff=0`：IPv6 UDP echo 收到 `b'pong:ping'`，IPv6 TCP 超时（未被阻断）；`cutoff=1`：TCP `10013`、UDP 无响应；测试后已删除临时 IPv6 地址 |
+| 真实应用 Edge | `msedge.exe`（headless `--dump-dom http://223.5.5.5/`） | PASS | `cutoff=0`：`bindRedirectV4Hits` 96→147、`packetsRewritten` 13→64，页面成功；`cutoff=1`：`packetsBlocked` 5→65，流量被阻断 |
+| GUI 启动自动加载 | 预置 `rules.json`（curl 规则），启动 `NetPicker.exe` | PASS | 无窗口交互（session 0）下进程存活、Tk 窗口存在；`rulesLoaded=1`，curl 走规则正常；无 `gui.log` 异常 |
+| GUI 每 tick 同步 + NIC 禁用 | GUI 运行中 `Disable-NetAdapter` 再 `Enable-NetAdapter` | PASS | 禁用后 ~1s `rules.json` 出现 `"cutoff":1`；恢复后 ~1s 回到 `"cutoff":0`；绑定 curl 始终可用（IP 未变） |
+| GUI 目标网卡不可用（互联网仍通） | 规则目标改为不存在的 `192.0.2.99`，真实网卡/互联网正常 | PASS | GUI 自动写 `cutoff=1` 并下发；绑定 curl `exit=7`，`packetsBlocked` 4→5；未绑定 `curl2.exe` 仍 OK；证明目标网卡缺失时不回落默认网卡 |
+| GUI 关闭释放 | 向 Tk 窗口发 `WM_CLOSE` | PASS | 两个 NetPicker 进程均优雅退出；`rulesLoaded=0`；`rules.json` 保留；curl 立即恢复 `exit=0` |
+| 重启回放 | 带 `cutoff=1` 规则重启 guest | PASS（修复后） | 启动后 `NetPickerWfpPoc0`/`NetPickerWfpAgent` Running，6 个 filter 存在，`rulesLoaded=1`，curl `exit=0`（注册表 blob 回放时 cutoff 归零）；修复前首次开机实测 `rulesLoaded=0`，根因是 agent 首次回放早于驱动设备就绪且不重试 |
+
+说明：VM 只有一张上网网卡，无法构造“目标网卡禁用 + 另一张网卡仍可上网”的双网卡物理拓扑；上表用“规则目标为不存在地址（GUI 计算 cutoff=1）而真实互联网仍通”等价验证了不回落默认网卡。重启回放时注册表 blob 中的 `cutoff` 按既有设计归零，GUI 打开后会立刻重算并重新下发。
+
+### 零窗口泄漏防护（出站守卫 + 旧目标阻断）+ 看门狗 + 托盘/自启/.lnk（2026-12-17，VM）
+
+环境同上；双网卡：`以太网` ifIndex 14 / LUID `1689399632855040`（`172.24.106.146`，默认上网），`以太网 2` ifIndex 18 / LUID `1689399699963904`（`10.77.0.2/24`，隔离交换机 `NP_Isolated`，测试时加 `0.0.0.0/0 via 10.77.0.1` 与静态邻居）。探针 `C:\np_stage\NP_Probe_f30c.exe`（UDP 100pps 连续发送、`getsockname` 本地源地址），TCP 现网流用 `python.exe` 运行 `tcpflow_dns.py`（到 `223.5.5.5:53` 的持久 TCP DNS 查询，每 150ms 一次并统计应答数）。
+
+本轮实现：
+- **内核出站守卫**：新增 `FWPM_LAYER_OUTBOUND_IPPACKET_V4/V6` callout（`OutboundGuard V4/V6`，与驱动同版本 `wfp_setup.exe` 注册）。包完成路由后检查：源地址等于某条启用规则的目标地址（含每族），且该族 cutoff 或出站 `IP_LOCAL_INTERFACE` LUID 不等于规则 `ifLuid` → 直接丢弃；loopback/自连豁免。完全不依赖用户态轮询，**看门狗窗口为 0**，既有 UDP socket、已有 TCP 连接同样覆盖。
+- **旧目标地址（stale）阻断**：`SET_RULES` 时同一 app 规则目标改变，驱动在 `NP_DEVICE_CONTEXT` 记录旧目标地址并绑定**新规则**的 `ifLuid`（新规则无 LUID 则 0 = 阻断所有出口）；旧源地址从其它网卡发出即被守卫阻断；规则绑回旧目标或 `ruleCount==0`/`CLEAR_RULES` 时清理；不改变规则结构体布局。
+- **每地址族 cutoff**：规则 `cutoff` 为位掩码（bit0=V4，bit1=V6），旧规则 `cutoff=1` 兼容映射为两族；规则被阻断时保留目标地址供守卫识别既有流。
+- **GUI 常驻看门狗**：独立线程每 180ms 快照网卡（`psutil` 快路径，不占 UI、不依赖“实时监控”开关；快照失败跳过本轮，避免瞬时报错把规则全阻断），与编辑/下发共用 `_ops_lock` 串行化，按规则签名比较避免无谓重推；同一网卡新主 IPv4/IPv6 自动跟随。
+- **托盘/自启/.lnk**：`Shell_NotifyIcon` 托盘；勾选“关闭窗口时最小化到托盘”时点 X 仅隐藏、规则持续生效，托盘菜单可显示主界面/退出并释放规则；未勾选时关闭即释放。开机自启用高权限登录任务 `NetPickerAutostart`（`--minimized`），启动时核对任务真实存在并回写设置；`.lnk` 规则加载时解析为目标 exe 并修复历史 tuple 字符串。
+
+| 场景 | 操作/规则 | 结果 | 证据（VM） |
+|---|---|---|---|
+| 每族 cutoff：仅禁 V6 | 规则 `cutoff_v6=1, cutoff_v4=0`，v4 目标有效 | PASS | v4 探针继续：`tx2 578→593`（+15/1.5s），`packetsBlocked` 不变；V6 单族阻断不误伤 V4 |
+| 每族 cutoff：仅禁 V4 | 同上改为 `cutoff_v4=1` | PASS | `tx2` 持平在 594，`packetsBlocked 14→32`（+18/1.5s）；恢复 `cutoff=0` 后 `tx2` 继续增长 |
+| 出站 LUID 不匹配（既有 socket） | 规则改绑 `10.77.0.9 / luid(NIC1)`，旧 socket 源 `10.77.0.2` 仍走 NIC2 | PASS | stale 旧源绑定新 `ifLuid=luid1`，NIC2 出口 `luid2≠luid1`：`tx2` 持平 1941，`packetsBlocked 110→121→138→153`；改绑回 `10.77.0.2 / luid2` 后 stale 被清、`tx2 1941→1951→1968`、`blk` 稳定 154 |
+| 新规则无 LUID（0 = 全阻断） | 规则改绑 `10.77.0.9 / luid=0` | PASS | 旧源 `10.77.0.2` 全出口阻断：`tx2` 持平 1969，`packetsBlocked 162→178`（+16/1.5s）；恢复 `10.77.0.2/luid2` 后 `tx2 1969→1977→1992`，`blk` 稳定 178 |
+| 既有 TCP 连接泄漏 | 持久 TCP 查询经 NIC1（源 `172.24.106.146`），规则从 `172.24.106.146/luid1` 改绑 NIC2 `10.77.0.2/luid2`，再绑回 | PASS | 正常：`replies 13→22`、`tx1 2157→2176`；改绑后守卫阻断：`replies` 冻结 24、`tx1` 持平 2177 两轮、`blk 181→184`；绑回后 stale 清除：`replies 25→64→74`、`tx1 2192→2213→2231`、`blk` 稳定 184 |
+| 虚拟机网卡物理断开（宿主 `Disconnect-VMNetworkAdapter`） | 规则 `10.77.0.2/luid2 cutoff=0`，探针持续发送 | PASS | 断开 8s 期间 adapter `Disconnected`，`tx2` 增量为 0（探针源 `10.77.0.2` 无法从其它网卡漏出）；重连后 `tx2` 恢复增长，驱动/系统正常 |
+| GUI 看门狗断链→恢复 | GUI 运行中宿主机断开再重连 VM 网卡 | PASS | 断链后首轮采样即 `rules.json cutoff=1, cutoff_v4=1`，`packetsBlocked` 从 61 持续增至 110；`tx2` 保持 1399；重连后 `cutoff=0/v4=0`，`tx2 1399→1592`，探针 `ok=230 fail=0`；无 `gui.log` |
+| 同网卡 IP 变化自动跟随 | `10.77.0.2/24 → 10.77.0.9/24 → 10.77.0.2/24` | PASS | 变化后 ~1.2s 内 `rules.json` 的 `target/ipv4` 更新为 `10.77.0.9`、`cutoff=0`；新探针 `local=10.77.0.9`、`tx2 1696→1743`；改回 `10.77.0.2` 后同样 ~1.2s 跟随，探针 `local=10.77.0.2`、`tx2 1833→1860` |
+| `.lnk` 规则修复 | `rules.json` 写入 `C:\np_stage\probe_link.lnk` 后启动 GUI | PASS | `rules.json` 自动改为 `C:\np_stage\NP_Probe_f30c.exe`，补全 `ifLuid=1689399699963904`、`rulesLoaded=1`；关闭后 `rulesLoaded=0` |
+| 托盘关闭驻留 + 托盘退出 | `minimize_to_tray=true` 时发 `WM_CLOSE`，再发托盘命令 1002 | PASS | `WM_CLOSE` 后 NetPicker 进程存活、托盘消息窗口存在、`rulesLoaded=1`、探针 `tx2 1291→1305` 继续；托盘退出后进程清空、`rulesLoaded=0`、`rules.json`/`settings.json` 保留 |
+| 托盘显示主界面 | 独立 Tk + `TrayIcon` 在宿主机 session 1 验证（不触碰驱动/规则） | PASS | `withdraw` 后 `viewable=0`；`WM_COMMAND 1001` 后 `viewable=1, state=normal`；`1002` 后 root 销毁、托盘线程退出 |
+| 开机自启状态同步 | VM：手动建任务 + 设置 `autostart=false` 启动 GUI；再删任务 + 设置 `autostart=true` 启动 GUI | PASS | 第一次启动后 `settings.json autostart=true`（核对任务存在）；第二次启动后回写 `autostart=false` 且任务不存在；任务创建/删除用 `schtasks /Create /SC ONLOGON /RL HIGHEST --minimized` 验证通过，无残留任务 |
+| 默认关闭释放 | `minimize_to_tray` 未启用时 `WM_CLOSE` | PASS | 两个 NetPicker 进程退出、`rulesLoaded=0`、`rules.json` 保留、探针继续走默认出口 |
+
+说明：VM 无交互桌面（PowerShell Direct 运行在 session 0），窗口可见性/托盘显示在宿主机 session 1 用隔离的 Tk + `TrayIcon` 单测验证；未做真实注销/重启登录触发 `NetPickerAutostart` 的测试（计划任务已创建并核对命令行）。VM 隔离网卡无全局 IPv6 地址，出站守卫 V6 分支按与 V4 相同代码路径实现，未做真实 IPv6 流量泄漏测试（前轮已验证 IPv6 AuthConnect 阻断）。
+
+### 宿主机（真机）安全验证（2026-12-17）
+
+环境：Windows 11 Pro 10.0.26300，testsigning on，BFE Running；3 个在用网卡：
+- `以太网`（Realtek PCIe GbE）`192.168.2.47/24`，默认路由 `192.168.2.1`（ifIndex 12）；
+- `以太网 2`（Remote NDIS，USB 共享网络）`192.168.100.100/24`，默认路由 `192.168.100.1`（ifIndex 25）；
+- `vEthernet (Default Switch)` `172.24.96.1/20`（Hyper-V 虚拟网卡）。
+
+部署结果：驱动保持已验证的 `FCAFF7F5190C1EA3`（与 VM 同哈希，无需重装）；`wfp_setup.exe` 更新为 `2251679E9CF26F5E`（含开机回放重试修复），`NetPicker.exe` 更新为 `9AF7AC2BC233FB08`（12,806,294 字节），两处均同步到 `dist\NetPickerWFP\` 与 `dist\NetPicker-v2\`；旧文件备份在 `backup\host-20261217-0945\`。
+
+安全约束与兜底（全程未禁用/修改任何真实网卡、IP、路由或防火墙）：
+- 测试前清掉历史遗留规则（`C:\Python312\python.exe → 192.168.2.47`），驱动 `rulesLoaded=0`、注册表 blob 删除，网络正常。
+- **唯一被绑定的进程**是 `curl.exe` 的独立副本 `C:\np_hosttest\NP_Probe_7c1e.exe`（唯一文件名，避免文件名兜底匹配到其它进程）；未绑定 `python.exe`、`curl.exe`、`explorer.exe`、浏览器等任何系统/常用程序。
+- 独立本地看门狗 `build\poc0\host_watchdog.ps1` 每 1s 探测 `223.5.5.5:80` 与 `223.6.6.6:80`：连续 4 次失败或达到 600s 硬超时会自动杀 GUI、停止 `NetPickerWfpAgent`、对驱动发 `CLEAR_RULES`、停止 `NetPickerWfpPoc0`、删除 `RuleSetV1` 并把 `rules.json` 改名隔离，随后退出。看门狗正常心跳与 dry-run 故障触发均已自测通过；测试结束后通过 stop 文件正常停止（日志：`build\poc0\host_watchdog.log`）。
+- fail-closed 用“规则目标改为不存在的 `192.0.2.99`”触发 `cutoff=1`，不拔插/禁用网卡，避免影响宿主机联网。
+
+| 场景 | 规则/操作 | 结果 | 证据（宿主机） |
+|---|---|---|---|
+| 旧规则清理 | `rulectl.py clear-rules` 清除 python 规则 | PASS | `rulesLoaded=0`；`RuleSetV1` 删除；curl 与唯一副本均 `exit=0 http=404` |
+| Agent 升级重启 | 停旧 agent → 更新两处 dist 的 `wfp_setup.exe` → 启动 agent | PASS | 6 个 filter 全部存在；新进程 PID 24988 运行 `dist\NetPickerWFP\tools\rulectl\wfp_setup.exe --service`；`rulesLoaded=0`；curl `404 exit=0` |
+| GUI 启动自动加载 | 预置 `rules.json`（`NP_Probe_7c1e.exe → 192.168.2.47`），启动 `dist\NetPickerWFP\NetPicker.exe` | PASS | ~1.6s 后 `rulesLoaded=1`；session 1 出现可见且响应的 `TkTopLevel|NetPicker` 窗口；绑定副本 `exit=0 http=404`；未绑定 curl `exit=0`；无 `gui.log` |
+| fail-closed（目标不存在，真机网络正常） | 将规则目标改为 `192.0.2.99` | PASS | ~1.4s 后 `rules.json` 写入 `cutoff=1` 并下发；绑定副本两次均 `exit=7 http=000`；`packetsBlocked` 0→2；未绑定 curl `exit=0 http=404`；Python urllib 能拿到 HTTP 404（网络正常） |
+| 切换到 USB/RNDIS 网卡 | 规则目标改为 `192.168.100.100`（默认出口仍为 192.168.2.47） | PASS | ~0.7s 后 `cutoff=0` 并推送新目标；绑定副本 `exit=0 http=404`；`packetsRewritten` 1→2（发生源地址改写）；未绑定 curl 正常 |
+| GUI 优雅关闭释放 | 向 Tk 窗口发 `WM_CLOSE` | PASS | 两个 NetPicker 进程 ~0.7s 内退出；`rulesLoaded=0`；注册表 blob 删除；`rules.json` 保留；绑定副本恢复可用；服务仍 Running；无 `gui.log` |
+| 首次打开（无规则）+ 界面检查 | 删除 `rules.json` 后再次启动 GUI | PASS | `rulesLoaded=0`，状态栏显示“环境就绪，请选择网卡并添加应用”；截图确认界面紧凑：网卡列表显示 3 张网卡及实时速率、应用表、实时速率曲线、连接表、管理员/TestSigning/BFE/驱动/代理状态与计数；优雅关闭成功 |
+
+宿主机验证后状态：驱动 `FCAFF7F5190C1EA3`、新 agent、新 GUI 已就位；`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running（自动启动）；`rulesLoaded=0`，`RuleSetV1` 与 `rules.json` 均不存在；无残留 NetPicker 进程与看门狗进程；最终 curl `223.5.5.5` / `223.6.6.6` 均 `exit=0 http=404`。说明：宿主机测试未做“禁用网卡”动作（该转换已在 VM 验证）；未在宿主机重启（重启回放已在 VM 验证）。
+
 ## 关键实现说明（影响可用性）
 
 - `ALE_BIND_REDIRECT` 需要 **可写层数据**：使用 `FwpsAcquireClassifyHandle0` + `FwpsAcquireWritableLayerDataPointer0` + `FwpsApplyModifiedLayerData0`。直接写 `LayerData` 不生效（已修复）。
 - bind 改写范围：`compat` 仅 wildcard bind（`0.0.0.0` / `::`）；`strict` 额外改写显式单播 bind（v4 跳过 `127/8`、组播、广播、`169.254/16`；v6 跳过 `::1`、`ff00::/8`、`fe80::/10`）。**bind 层仅处理 UDP**：TCP 的 bind（尤其是隐式 loopback bind）不改写，避免破坏进程内 socketpair。
 - `ALE_CONNECT_REDIRECT` 只改本地源地址（`FWPS_CONNECT_REQUEST0->localAddressAndPort`），远端不动，因此不需要代理/redirect handle；只对 TCP 生效，承担全部 TCP 源地址选择。loopback 流（本地或远端为 `127/8`、`::1`、`::ffff:127/8`）直接放行不改写。V4/V6 同语义。
-- 服务化：`wfp_setup.exe install-service` 注册 `NetPickerWfpAgent`（LocalSystem、自动启动、依赖驱动服务），服务内保持动态 BFE 会话并在 BFE 重启后自愈；规则表同时持久化到 `HKLM\SOFTWARE\NetPicker\RuleSetV1`，开机自动重放。
+- **Fail-closed 在 `ALE_AUTH_CONNECT_V4/V6` 落地**：重定向层不能阻断；命中规则的绑定应用在 `cutoff=1`（目标网卡不可用）或规则缺少对应地址族目标时被阻断（TCP `connect` / UDP 首包），不会回落到默认网卡。非绑定应用、loopback 以及防火墙决定都不受影响（未阻断时不改 `actionType`）。`compat`/`strict` 现在只描述显式 bind 是否改写，不再表示“失败回退系统默认路由”。
+- GUI 每秒 tick 驱动实时监控 + `_sync_cutoff`：目标地址消失/网卡禁用 → `cutoff=1` 下发阻断；恢复 → `cutoff=0`；仅变化时重推，失败自动重试；关闭窗口清空驱动规则与注册表 blob（保留 `rules.json`）。
+- 服务化：`wfp_setup.exe install-service` 注册 `NetPickerWfpAgent`（LocalSystem、自动启动、依赖驱动服务），服务内保持动态 BFE 会话（注册 6 个 callout + 6 个 filter）并在 BFE 重启后自愈；规则表同时持久化到 `HKLM\SOFTWARE\NetPicker\RuleSetV1`，开机自动重放（回放失败每 2s 重试，直到驱动设备就绪）。
 - 匹配支持：文件名（大小写不敏感）或完整路径/路径后缀匹配（兼容 `C:\...` 与 `\Device\HarddiskVolume...\...` 形态的后缀比对）；`*` 仅用于调试。
 - 规则控制面：`rulectl.py add-rule/remove-rule/list-rules/refresh`，状态在 `%ProgramData%\NetPicker\rules.json`；`refresh` 重新解析接口别名对应的 IPv4（NIC 变更后手动触发）。
 - 当前规则来源：`SET_RULES`（最多 32 条，首条命中即应用）+ `SET_TARGET_V4`（PoC-1 兼容回退）。
@@ -152,14 +241,20 @@
 | 真实 IM | `TIM.exe` | 按规则放行/阻断 | DONE（VM，服务路径） | 坏 IP 0 连接；本机 IP 7 条 Established |
 | IPv6 | 任意 IPv6 连接 | 改写/放行策略明确 | DONE（VM，v4/v6 同语义） | `2001:db8:1::/64` 实测 bind/connect strict/compat |
 | 服务化/持久化 | 重启、服务重启 | 规则自动恢复 | DONE（VM） | 注册表重放 + 服务自启动 + BFE 自愈 |
-| DNS 行为 | 系统解析/应用内置 DoH | 记录影响 | PARTIAL（VM） | libcurl 线程解析器在 TCP 规则下的 loopback 冲突已修复；curl 坏规则 DNS 正常、仅连接失败 |
-| NIC 变更/下线 | 切换网卡/IP | 规则刷新后生效 | PARTIAL | `rulectl.py refresh` 可重解析别名；无自动跟随 |
+| 未绑定应用 | 任意非规则进程 | 行为不变 | DONE（VM） | `curl2.exe`/PowerShell 在绑定应用被阻断时仍正常 |
+| Fail-closed（网卡不可用/目标缺失） | 绑定应用 | 不回落默认网卡，直接阻断 | DONE（VM） | `cutoff=1` 或目标地址不存在：TCP `10013`/curl `exit=7`，`packetsBlocked` 增长；未绑定应用不受影响 |
+| DNS 行为 | 系统解析/应用内置 DoH | 记录影响 | PARTIAL（VM） | libcurl 线程解析器在 TCP 规则下的 loopback 冲突已修复；curl 坏规则 DNS 正常、仅连接失败；DNS 由 Dnscache/svchost 发出，不随绑定应用改写 |
+| NIC 变更/下线 | 切换网卡/IP、禁用/启用 | 规则自动 fail-closed，恢复后自动放行 | DONE（VM，GUI） | GUI 每秒检测目标地址：禁用网卡 ~1s 写 `cutoff=1`，启用后 ~1s 写 `cutoff=0`；`rules.json` 为持久判据 |
+| 开机回放 | 重启 guest | 规则自动恢复 | DONE（VM，修复后） | 注册表 blob 回放 `rulesLoaded=1`；修复前开机首次回放可能因驱动设备未就绪而丢失 |
 | Win10 22H2/Win11 23H2+ | - | 行为一致 | TODO | 当前已覆盖 Win10 22H2 VM |
 
 ## 已知限制
 
-- 无自动 NIC IP 跟踪：规则携带具体地址；NIC 变更后需 `rulectl.py refresh`（仅接口别名规则）或重下发。
-- 链路本地 IPv6 显式 bind 在 strict 下不改写（scope id 处理未实现）；全局/ULA 地址与 connect 重定向可用。
+- 规则携带具体地址：网卡 IP 变化后，GUI 会在下一次 tick 将旧目标视为不可用并 fail-closed；要恢复放行需重新添加规则或 `rulectl.py refresh`（仅接口别名规则）。当前没有“自动把规则目标改成新 IP”的跟随逻辑。
+- 双栈规则需要同时带 v4/v6 目标；只有一族的规则会让另一族被 fail-closed 阻断（这是有意行为，避免从默认网卡泄漏）。
+- 链路本地 IPv6（`fe80::/10`）显式 bind 在 strict 下不改写（scope id 处理未实现）；全局/ULA 地址与 connect 重定向可用。
 - connect 级重定向仅 TCP；UDP 出口依赖 bind（显式 bind 需 `strict`）。
-- 无 UWP/AppContainer 包身份匹配（`MATCH_UWP_PFN` 结构已预留，未实现）。
+- 无 UWP/AppContainer 包身份匹配（`MATCH_UWP_PFN` 结构已预留，未实现）；UWP 真实校验需要交互桌面。
 - 未做签名/发布级安装包（当前 test-sign + 手工 `sc create` + `install-service`）；IOCTL 安全描述符仍为 PoC 宽松策略。
+- GUI 的拖拽/按钮交互未在隔离 VM 的 session 0 中自动化验证；VM 验证覆盖启动自动加载、每秒刷新、cutoff 同步、优雅关闭与驱动计数，拖拽绑定逻辑由同一 `rulectl._normalize_rule`/`_push_rules` 路径承担。
+- 重启回放时注册表 blob 的 `cutoff` 按设计归零，开机到 GUI 打开之间不会保持“网卡不可用即阻断”；GUI 打开后立即重算。

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "app": "D:\\软件\\QQTIM\\Bin\\TIM.exe",
+      "target": "192.168.100.100",
+      "iface": null,
+      "ipv4": "192.168.100.100",
+      "ipv6": null,
+      "proto": "both",
+      "mode": "compat",
+      "enabled": 1,
+      "cutoff": 0
+    },
+    {
+      "app": "D:\\software\\GameViewer\\GameViewer.exe",
+      "target": "192.168.100.100",
+      "iface": null,
+      "ipv4": "192.168.100.100",
+      "ipv6": null,
+      "proto": "both",
+      "mode": "compat",
+      "enabled": 1,
+      "cutoff": 0
+    },
+    {
+      "app": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+      "target": "192.168.100.100",
+      "iface": null,
+      "ipv4": "192.168.100.100",
+      "ipv6": null,
+      "proto": "both",
+      "mode": "compat",
+      "enabled": 1
+    },
+    {
+      "app": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "target": "192.168.100.100",
+      "iface": null,
+      "ipv4": "192.168.100.100",
+      "ipv6": null,
+      "proto": "both",
+      "mode": "compat",
+      "enabled": 1
+    }
+  ]
+}

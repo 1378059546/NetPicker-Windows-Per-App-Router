@@ -114,13 +114,19 @@ Rule {
 
 ## 4. WFP 分层与 Callout 设计
 
-### 核心分层（MVP）
+### 核心分层（MVP，已落地）
 - `FWPM_LAYER_ALE_BIND_REDIRECT_V4` / `V6`
   - 目的：在 bind/隐式 bind 时改写本地源地址为目标网卡 IP。
-  - 适用：TCP/UDP 出站；UDP 场景尤其依赖这里（connect-redirect 不适合改本地源选择）。
+  - 仅处理 UDP；`compat` 只改 wildcard bind，`strict` 也改显式单播 bind（跳过 loopback/组播/广播/链路本地）。
+- `FWPM_LAYER_ALE_CONNECT_REDIRECT_V4` / `V6`
+  - 目的：TCP 建连时改写本地源地址为目标网卡 IP（远端不变，无需代理）。
+  - 承担全部 TCP 源地址选择；loopback 流不改写。
 - `FWPM_LAYER_ALE_AUTH_CONNECT_V4` / `V6`
-  - 目的：审计/兜底 enforcement。若发现未按预期绑定（或无法在 bind 阶段处理的情况），`strict` 可阻断，`compat` 放行并记录。
+  - 目的：**fail-closed 阻断**。命中规则的绑定应用在目标网卡不可用（`cutoff=1`）或规则缺少当前地址族目标时，在此层 `FWP_ACTION_BLOCK`。
+  - 重定向层不能阻断（返回 BLOCK 会被 WFP 忽略），所以真正的阻止必须放在这里；未阻断的流不改 `actionType`，不影响 Windows 防火墙等其它过滤。
   - 不在此层做源地址改写。
+
+> WFP 对象总数：1 provider + 1 sublayer + 6 callout + 6 filter（Bind/Connect/AuthConnect × V4/V6）。`wfp_setup.exe` 必须与驱动同版本重建，旧版只注册 bind 层。
 
 ### 可选/后续
 - `FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4/V6`：观测/诊断端口分配问题。
@@ -132,7 +138,7 @@ Rule {
 3. 查规则表（只读）。无命中 -> `permit`。
 4. 解析目标源地址：
    - IPv4：目标网卡主地址；IPv6 同理（link-local 需注意 scope/接口）。
-   - 若网卡无可用地址：`strict` -> `block`；`compat` -> `permit + reason=NO_ADDR`。
+   - 若网卡无可用地址（`cutoff=1`）或规则缺少该地址族目标：在 `ALE_AUTH_CONNECT` 层 `block`（fail-closed，绑定应用不回落默认网卡）；未绑定应用不在规则内，不受影响。
 5. bind-redirect：
    - 仅当本地地址为通配（`0.0.0.0`/`::`）或策略允许覆盖时改写。
    - 端口为 0 保持 0（系统分配临时端口）；非 0 谨慎处理冲突。
@@ -149,7 +155,7 @@ Rule {
 5. **Loopback 豁免**：默认豁免 `127.0.0.1/::1`，防止 IPC 自毁。
 6. **UWP**：MVP 先不承诺；V1 用 `ALE_PACKAGE_ID` 匹配并实测 Store 应用/Win32 broker。
 7. **IPv6**：MVP 可先 IPv4 打通 + IPv6 开关；若目标环境有 IPv6 游戏/QUIC，再补齐 V6。
-8. **Fail 模式**：默认 `compat`（不让用户断网）；游戏专用规则可选 `strict`。
+8. **Fail 模式（2026-12-17 调整）**：绑定应用一律 **fail-closed**——目标网卡不可用或缺少对应地址族目标时阻断，绝不回落到默认网卡。`compat`/`strict` 只控制显式 bind 是否改写，不再表示“失败回退”。未绑定应用保持系统默认行为。
 
 ---
 
@@ -190,6 +196,19 @@ Rule {
 > 5）DDNet 20.2.1 真实游戏实测通过：UDP 握手 + HTTPS 主列表均可按规则分流，坏地址规则下
 > 宿主抓包 0 包；期间发现并修复 TCP 隐式 bind 改写破坏 libcurl 线程解析器（loopback socketpair）
 > 的问题——TCP 源选择统一由 connect 层负责，bind 层只改 UDP。UWP 侦察仍未开始。
+>
+> 进度（2026-12-17，隔离 VM）：新增 `ALE_AUTH_CONNECT_V4/V6` callout 实现真正 fail-closed
+> （重定向层无法阻断），验证 `cutoff=1` 时 TCP/UDP 被阻断、`cutoff=0` 恢复、未绑定应用/loopback/
+> Windows 防火墙不受影响；双栈规则按地址族分别放行/阻断；GUI 修复每秒 tick 未启动的问题，
+> 实现启动自动加载、网卡禁用 ~1s 自动 `cutoff=1`、恢复 ~1s 自动 `cutoff=0`、优雅关闭释放规则；
+> 修复 agent 开机回放早于驱动设备就绪导致 `rulesLoaded=0` 的竞态（每 2s 重试）。
+> 验证记录见 `docs/wfp-compat-matrix.md` 的 2026-12-17 小节。
+>
+> 进度（2026-12-17，宿主机安全验证）：按用户授权在真机部署新 agent + 新 GUI（驱动哈希与 VM 一致），
+> 采用“独立看门狗 + 仅绑定唯一副本 exe + 不修改任何网卡/路由/防火墙 + 不存在目标触发 cutoff”方案，
+> 验证 GUI 自动加载规则、fail-closed 阻断（`cutoff=1`）、切到 USB/RNDIS 网卡改写成功、
+> 优雅关闭释放规则（`rulesLoaded=0`）、首次打开界面可用；全程宿主机联网正常，测试后规则清空、
+> 无残留进程，详见 `docs/wfp-compat-matrix.md` 的“宿主机（真机）安全验证（2026-12-17）”。
 
 ---
 
@@ -200,8 +219,9 @@ Rule {
 | 普通 TCP（curl/浏览器） | 出口 IP = 选定网卡 IP |
 | UDP（DNS/QUIC/自写 UDP demo） | 出口 IP = 选定网卡 IP |
 | 未命中应用 | 行为与原系统一致 |
-| 网卡禁用/无 IP（strict） | 新连接被阻断，UI 有明确原因 |
-| 网卡禁用/无 IP（compat） | 回退默认路由，UI 告警 |
+| 网卡禁用/无 IP（绑定应用） | 新连接被阻断（fail-closed），UI 显示“已阻断(网卡不可用)”，不回落默认路由 |
+| 网卡恢复/IP 回来 | 自动恢复 `cutoff=0`，新连接重新走目标网卡 |
+| 关闭 GUI | 驱动规则与注册表 blob 清空，系统立即恢复默认行为；`rules.json` 保留 |
 | loopback/本机 IPC | 不受影响 |
 | 已显式 bind 本地 IP 的应用 | 按配置跳过/覆盖，行为可解释 |
 | IPv6（若启用） | V6 出口正确；无 V6 地址时按策略处理 |

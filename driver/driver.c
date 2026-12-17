@@ -109,6 +109,62 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     return status;
 }
 
+static BOOLEAN NpSameAppPath(_In_ const WCHAR* A, _In_ const WCHAR* B)
+{
+    ULONG i;
+    for (i = 0; i < NETPICKER_MAX_PATH_CHARS; i++) {
+        WCHAR ca = A[i];
+        WCHAR cb = B[i];
+        if (ca >= L'A' && ca <= L'Z') ca = (WCHAR)(ca + (L'a' - L'A'));
+        if (cb >= L'A' && cb <= L'Z') cb = (WCHAR)(cb + (L'a' - L'A'));
+        if (ca != cb) return FALSE;
+        if (ca == 0) return TRUE;
+    }
+    return TRUE;
+}
+
+static VOID NpAddStaleV4Locked(_In_ PNP_DEVICE_CONTEXT Ctx, _In_ UINT32 V4Addr, _In_ UINT64 IfLuid)
+{
+    ULONG i, idx;
+    if (V4Addr == 0) return;
+    for (i = 0; i < NETPICKER_MAX_STALE_TARGETS; i++) {
+        if (Ctx->StaleV4[i].valid && Ctx->StaleV4[i].v4Addr == V4Addr) {
+            Ctx->StaleV4[i].ifLuid = IfLuid;
+            return;
+        }
+    }
+    idx = (Ctx->StaleV4Count < NETPICKER_MAX_STALE_TARGETS) ? Ctx->StaleV4Count++ : Ctx->StaleV4Next;
+    Ctx->StaleV4Next = (idx + 1) % NETPICKER_MAX_STALE_TARGETS;
+    Ctx->StaleV4[idx].valid = 1;
+    Ctx->StaleV4[idx].ifLuid = IfLuid;
+    Ctx->StaleV4[idx].v4Addr = V4Addr;
+}
+
+static VOID NpAddStaleV6Locked(_In_ PNP_DEVICE_CONTEXT Ctx, _In_ const UINT8* V6Addr, _In_ UINT64 IfLuid)
+{
+    ULONG i, idx;
+    for (i = 0; i < NETPICKER_MAX_STALE_TARGETS; i++) {
+        if (Ctx->StaleV6[i].valid && RtlEqualMemory(Ctx->StaleV6[i].v6Addr, V6Addr, 16)) {
+            Ctx->StaleV6[i].ifLuid = IfLuid;
+            return;
+        }
+    }
+    idx = (Ctx->StaleV6Count < NETPICKER_MAX_STALE_TARGETS) ? Ctx->StaleV6Count++ : Ctx->StaleV6Next;
+    Ctx->StaleV6Next = (idx + 1) % NETPICKER_MAX_STALE_TARGETS;
+    Ctx->StaleV6[idx].valid = 1;
+    Ctx->StaleV6[idx].ifLuid = IfLuid;
+    RtlCopyMemory(Ctx->StaleV6[idx].v6Addr, V6Addr, 16);
+}
+
+static BOOLEAN NpV6IsZero(_In_ const UINT8* Addr)
+{
+    ULONG i;
+    for (i = 0; i < 16; i++) {
+        if (Addr[i] != 0) return FALSE;
+    }
+    return TRUE;
+}
+
 NTSTATUS NpEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
     NTSTATUS status;
@@ -253,6 +309,44 @@ VOID NpEvtIoDeviceControl(
         rules = (PNETPICKER_RULE_V1)((PUCHAR)in + sizeof(*in));
 
         WdfSpinLockAcquire(ctx->RuleLock);
+        /* Remember old target addresses for rules that keep existing while
+         * their target IP changes: sockets created before the change still
+         * carry the old source address and must not leak via another NIC. */
+        if (in->ruleCount == 0) {
+            RtlZeroMemory(ctx->StaleV4, sizeof(ctx->StaleV4));
+            RtlZeroMemory(ctx->StaleV6, sizeof(ctx->StaleV6));
+            ctx->StaleV4Count = 0;
+            ctx->StaleV4Next = 0;
+            ctx->StaleV6Count = 0;
+            ctx->StaleV6Next = 0;
+        } else {
+            for (i = 0; i < ctx->RuleCount; i++) {
+                NP_RULE_ENTRY* old = &ctx->Rules[i];
+                UINT32 j;
+                PNETPICKER_RULE_V1 nr = NULL;
+                if (!old->enabled) continue;
+                if (old->v4Addr == 0 && NpV6IsZero(old->v6Addr)) continue;
+                for (j = 0; j < in->ruleCount; j++) {
+                    if (!rules[j].enabled) continue;
+                    if (rules[j].structSize != sizeof(NETPICKER_RULE_V1)) continue;
+                    if (rules[j].matchType != NETPICKER_MATCH_EXE_PATH) continue;
+                    if (!NpSameAppPath(old->appPath, rules[j].appPath)) continue;
+                    nr = &rules[j];
+                    break;
+                }
+                if (!nr) continue; /* rule removed: release, do not carry stale */
+                if (old->v4Addr != 0 && old->v4Addr != nr->v4Addr) {
+                    /* Bind stale old source to the NEW rule's interface: after a
+                     * rebind to another NIC the old socket must not keep egressing
+                     * the previous NIC (ifLuid 0 means fail closed on all NICs). */
+                    NpAddStaleV4Locked(ctx, old->v4Addr, nr->ifLuid);
+                }
+                if (!NpV6IsZero(old->v6Addr) &&
+                    !RtlEqualMemory(old->v6Addr, nr->v6Addr, 16)) {
+                    NpAddStaleV6Locked(ctx, old->v6Addr, nr->ifLuid);
+                }
+            }
+        }
         RtlZeroMemory(ctx->Rules, sizeof(ctx->Rules));
         ctx->RuleCount = 0;
         for (i = 0; i < in->ruleCount; i++) {
@@ -267,7 +361,33 @@ VOID NpEvtIoDeviceControl(
             ctx->Rules[ctx->RuleCount].v4Addr = rules[i].v4Addr;
             RtlCopyMemory(ctx->Rules[ctx->RuleCount].v6Addr, rules[i].v6Addr, 16);
             RtlCopyMemory(ctx->Rules[ctx->RuleCount].appPath, rules[i].appPath, sizeof(ctx->Rules[ctx->RuleCount].appPath));
+            ctx->Rules[ctx->RuleCount].cutoff = rules[i].cutoff;
             ctx->RuleCount++;
+        }
+        /* Current rule targets supersede stale entries for the same address
+         * (e.g. the app is later bound back to an earlier NIC / IP). */
+        for (i = 0; i < NETPICKER_MAX_STALE_TARGETS; i++) {
+            if (ctx->StaleV4[i].valid) {
+                UINT32 j;
+                for (j = 0; j < ctx->RuleCount; j++) {
+                    NP_RULE_ENTRY* r = &ctx->Rules[j];
+                    if (r->enabled && r->v4Addr != 0 && r->v4Addr == ctx->StaleV4[i].v4Addr) {
+                        ctx->StaleV4[i].valid = 0;
+                        break;
+                    }
+                }
+            }
+            if (ctx->StaleV6[i].valid) {
+                UINT32 j;
+                for (j = 0; j < ctx->RuleCount; j++) {
+                    NP_RULE_ENTRY* r = &ctx->Rules[j];
+                    if (r->enabled && !NpV6IsZero(r->v6Addr) &&
+                        RtlEqualMemory(r->v6Addr, ctx->StaleV6[i].v6Addr, 16)) {
+                        ctx->StaleV6[i].valid = 0;
+                        break;
+                    }
+                }
+            }
         }
         WdfSpinLockRelease(ctx->RuleLock);
 
@@ -279,6 +399,12 @@ VOID NpEvtIoDeviceControl(
     case IOCTL_NETPICKER_CLEAR_RULES:
         WdfSpinLockAcquire(ctx->RuleLock);
         RtlZeroMemory(ctx->Rules, sizeof(ctx->Rules));
+        RtlZeroMemory(ctx->StaleV4, sizeof(ctx->StaleV4));
+        RtlZeroMemory(ctx->StaleV6, sizeof(ctx->StaleV6));
+        ctx->StaleV4Count = 0;
+        ctx->StaleV4Next = 0;
+        ctx->StaleV6Count = 0;
+        ctx->StaleV6Next = 0;
         ctx->RuleCount = 0;
         WdfSpinLockRelease(ctx->RuleLock);
         ctx->HardcodedEnabled = FALSE;

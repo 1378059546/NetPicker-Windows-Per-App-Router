@@ -1,0 +1,12 @@
+[SC] QueryServiceConfig 成功
+
+SERVICE_NAME: NetPickerWfpAgent
+        TYPE               : 10  WIN32_OWN_PROCESS 
+        START_TYPE         : 2   AUTO_START
+        ERROR_CONTROL      : 1   NORMAL
+        BINARY_PATH_NAME   : "D:\software\NetPicker\dist\NetPickerWFP\tools\rulectl\wfp_setup.exe" --service
+        LOAD_ORDER_GROUP   : 
+        TAG                : 0
+        DISPLAY_NAME       : NetPicker WFP Agent
+        DEPENDENCIES       : NetPickerWfpPoc0
+        SERVICE_START_NAME : LocalSystem

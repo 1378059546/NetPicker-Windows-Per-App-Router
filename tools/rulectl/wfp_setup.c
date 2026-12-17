@@ -35,11 +35,20 @@ static GUID g_CalloutKeyV4 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x
 static GUID g_CalloutKeyV6 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x4c, 0x5d, 0x6e, 0x7f, 0x22 } };
 static GUID g_CalloutConnectKeyV4 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x4c, 0x5d, 0x6e, 0x7f, 0x23 } };
 static GUID g_CalloutConnectKeyV6 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x4c, 0x5d, 0x6e, 0x7f, 0x24 } };
+/* Fail-closed blocking callouts (redirect layers cannot block a flow). */
+static GUID g_CalloutAuthKeyV4 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x4c, 0x5d, 0x6e, 0x7f, 0x25 } };
+static GUID g_CalloutAuthKeyV6 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x4c, 0x5d, 0x6e, 0x7f, 0x26 } };
+/* Kernel zero-window guard for already-established flows on a dropped NIC. */
+static GUID g_CalloutOutGuardKeyV4 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x4c, 0x5d, 0x6e, 0x7f, 0x27 } };
+static GUID g_CalloutOutGuardKeyV6 = { 0x8d6f2a10, 0x9f2b, 0x4d2f, { 0x9b, 0x1a, 0x2, 0x4c, 0x5d, 0x6e, 0x7f, 0x28 } };
 
 static HANDLE g_Engine;
 static HANDLE g_StopEvent;
 static SERVICE_STATUS_HANDLE g_Ssh;
 static SERVICE_STATUS g_Ss;
+/* Registry replay is best effort per attempt; at boot the driver device may not
+ * be ready yet when the agent first runs, so keep retrying until it succeeds. */
+static BOOL g_ReplayDone = FALSE;
 
 static DWORD EngineOpen(HANDLE* engine)
 {
@@ -141,6 +150,42 @@ static DWORD AddObjects(HANDLE engine)
     st = FwpmCalloutAdd0(engine, &callout, NULL, NULL);
     if (st && st != FWP_E_ALREADY_EXISTS) goto abort;
 
+    memset(&callout, 0, sizeof(callout));
+    callout.calloutKey = g_CalloutAuthKeyV4;
+    callout.displayData.name = L"NetPickerWfp AuthConnect V4";
+    callout.displayData.description = L"Fail-closed block v4";
+    callout.providerKey = &g_ProviderKey;
+    callout.applicableLayer = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+    st = FwpmCalloutAdd0(engine, &callout, NULL, NULL);
+    if (st && st != FWP_E_ALREADY_EXISTS) goto abort;
+
+    memset(&callout, 0, sizeof(callout));
+    callout.calloutKey = g_CalloutAuthKeyV6;
+    callout.displayData.name = L"NetPickerWfp AuthConnect V6";
+    callout.displayData.description = L"Fail-closed block v6";
+    callout.providerKey = &g_ProviderKey;
+    callout.applicableLayer = FWPM_LAYER_ALE_AUTH_CONNECT_V6;
+    st = FwpmCalloutAdd0(engine, &callout, NULL, NULL);
+    if (st && st != FWP_E_ALREADY_EXISTS) goto abort;
+
+    memset(&callout, 0, sizeof(callout));
+    callout.calloutKey = g_CalloutOutGuardKeyV4;
+    callout.displayData.name = L"NetPickerWfp OutboundGuard V4";
+    callout.displayData.description = L"Zero-window stale-source leak guard v4";
+    callout.providerKey = &g_ProviderKey;
+    callout.applicableLayer = FWPM_LAYER_OUTBOUND_IPPACKET_V4;
+    st = FwpmCalloutAdd0(engine, &callout, NULL, NULL);
+    if (st && st != FWP_E_ALREADY_EXISTS) goto abort;
+
+    memset(&callout, 0, sizeof(callout));
+    callout.calloutKey = g_CalloutOutGuardKeyV6;
+    callout.displayData.name = L"NetPickerWfp OutboundGuard V6";
+    callout.displayData.description = L"Zero-window stale-source leak guard v6";
+    callout.providerKey = &g_ProviderKey;
+    callout.applicableLayer = FWPM_LAYER_OUTBOUND_IPPACKET_V6;
+    st = FwpmCalloutAdd0(engine, &callout, NULL, NULL);
+    if (st && st != FWP_E_ALREADY_EXISTS) goto abort;
+
     st = AddOneFilter(engine, L"NetPickerWfp Filter V4", &FWPM_LAYER_ALE_BIND_REDIRECT_V4, &g_CalloutKeyV4);
     if (st) goto abort;
     st = AddOneFilter(engine, L"NetPickerWfp Filter V6", &FWPM_LAYER_ALE_BIND_REDIRECT_V6, &g_CalloutKeyV6);
@@ -148,6 +193,14 @@ static DWORD AddObjects(HANDLE engine)
     st = AddOneFilter(engine, L"NetPickerWfp Filter Connect V4", &FWPM_LAYER_ALE_CONNECT_REDIRECT_V4, &g_CalloutConnectKeyV4);
     if (st) goto abort;
     st = AddOneFilter(engine, L"NetPickerWfp Filter Connect V6", &FWPM_LAYER_ALE_CONNECT_REDIRECT_V6, &g_CalloutConnectKeyV6);
+    if (st) goto abort;
+    st = AddOneFilter(engine, L"NetPickerWfp Filter AuthConnect V4", &FWPM_LAYER_ALE_AUTH_CONNECT_V4, &g_CalloutAuthKeyV4);
+    if (st) goto abort;
+    st = AddOneFilter(engine, L"NetPickerWfp Filter AuthConnect V6", &FWPM_LAYER_ALE_AUTH_CONNECT_V6, &g_CalloutAuthKeyV6);
+    if (st) goto abort;
+    st = AddOneFilter(engine, L"NetPickerWfp Filter OutboundGuard V4", &FWPM_LAYER_OUTBOUND_IPPACKET_V4, &g_CalloutOutGuardKeyV4);
+    if (st) goto abort;
+    st = AddOneFilter(engine, L"NetPickerWfp Filter OutboundGuard V6", &FWPM_LAYER_OUTBOUND_IPPACKET_V6, &g_CalloutOutGuardKeyV6);
     if (st) goto abort;
 
     st = FwpmTransactionCommit0(engine);
@@ -159,32 +212,35 @@ abort:
     return st ? st : E_FAIL;
 }
 
-/* Push the rule blob saved by rulectl.py into the driver. Best effort. */
-static void ApplyRulesFromRegistry(void)
+/* Push the rule blob saved by rulectl.py into the driver.
+ * Returns TRUE when there is nothing to replay or the replay succeeded; FALSE
+ * when the driver device/IOCTL was not ready yet (caller retries). */
+static BOOL ApplyRulesFromRegistry(void)
 {
     HKEY key = NULL;
     DWORD type = 0, size = 0, st;
     BYTE* blob = NULL;
     HANDLE dev;
     DWORD returned = 0;
+    BOOL ok = FALSE;
 
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_RULES_KEY, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-        return;
+        return TRUE; /* no saved rules */
     }
     st = RegQueryValueExW(key, REG_RULES_VALUE, NULL, &type, NULL, &size);
     if (st != ERROR_SUCCESS || type != REG_BINARY || size < sizeof(NETPICKER_RULE_SET_V1)) {
         RegCloseKey(key);
-        return;
+        return TRUE;
     }
     blob = (BYTE*)malloc(size);
     if (!blob) {
         RegCloseKey(key);
-        return;
+        return TRUE; /* out of memory: nothing sensible to retry */
     }
     if (RegQueryValueExW(key, REG_RULES_VALUE, NULL, &type, blob, &size) != ERROR_SUCCESS) {
         free(blob);
         RegCloseKey(key);
-        return;
+        return TRUE;
     }
     RegCloseKey(key);
 
@@ -192,13 +248,19 @@ static void ApplyRulesFromRegistry(void)
                       0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (dev == INVALID_HANDLE_VALUE) {
         free(blob);
-        return;
+        return FALSE;
     }
-    if (!DeviceIoControl(dev, IOCTL_NETPICKER_SET_RULES, blob, size, NULL, 0, &returned, NULL)) {
-        /* driver may not be started yet; service loop will retry */
-    }
+    ok = DeviceIoControl(dev, IOCTL_NETPICKER_SET_RULES, blob, size, NULL, 0, &returned, NULL) ? TRUE : FALSE;
     CloseHandle(dev);
     free(blob);
+    return ok;
+}
+
+static void MaybeReplayRules(void)
+{
+    if (!g_ReplayDone && ApplyRulesFromRegistry()) {
+        g_ReplayDone = TRUE;
+    }
 }
 
 static void EnsureObjects(void)
@@ -211,8 +273,8 @@ static void EnsureObjects(void)
                 FwpmEngineClose0(engine);
                 return;
             }
-            ApplyRulesFromRegistry();
         }
+        MaybeReplayRules();
         g_Engine = engine;
         return;
     }
@@ -233,6 +295,8 @@ static void EnsureObjects(void)
         }
         FwpmEngineClose0(chk);
     }
+    /* 驱动刚启动时设备可能还未就绪：重试注册表回放，成功后恢复正常巡检间隔 */
+    MaybeReplayRules();
 }
 
 static DWORD WINAPI ServiceWorker(LPVOID unused)
@@ -240,7 +304,7 @@ static DWORD WINAPI ServiceWorker(LPVOID unused)
     UNREFERENCED_PARAMETER(unused);
     while (WaitForSingleObject(g_StopEvent, 0) == WAIT_TIMEOUT) {
         EnsureObjects();
-        WaitForSingleObject(g_StopEvent, 15000);
+        WaitForSingleObject(g_StopEvent, g_ReplayDone ? 15000 : 2000);
     }
     return 0;
 }
