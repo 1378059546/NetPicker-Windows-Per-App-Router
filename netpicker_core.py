@@ -11,6 +11,7 @@ import ast
 import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -456,7 +457,14 @@ def load_blocked() -> list[dict]:
         if not key or key in seen:
             continue
         seen.add(key)
-        out.append({"app": app, "name": name or Path(app).stem})
+        entry = {"app": app, "name": name or Path(app).stem}
+        if isinstance(item, dict):
+            if item.get("related"):
+                entry["related"] = True
+            group = str(item.get("group") or "")
+            if group:
+                entry["group"] = group
+        out.append(entry)
     out.sort(key=lambda x: (x.get("name") or "").lower())
     return out
 
@@ -473,7 +481,13 @@ def save_blocked(entries: list[dict]) -> None:
             if not key or key in seen:
                 continue
             seen.add(key)
-            clean.append({"app": app, "name": str(e.get("name") or Path(app).stem)})
+            item = {"app": app, "name": str(e.get("name") or Path(app).stem)}
+            if e.get("related"):
+                item["related"] = True
+            group = str(e.get("group") or "")
+            if group:
+                item["group"] = group
+            clean.append(item)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"version": 1, "apps": clean}, f, ensure_ascii=False, indent=2)
         os.replace(tmp, BLOCKED_PATH)
@@ -508,6 +522,245 @@ def is_blocked_path(path: str, blocked_entries: list[dict] | None = None) -> boo
         blocked_entries = load_blocked()
     key = _norm_key(path)
     return any(_norm_key(e.get("app", "")) == key for e in blocked_entries)
+
+
+# ---------------------------------------------------------------------------
+# related helper executables ("应用族"): bundling helpers when blocking an app
+# ---------------------------------------------------------------------------
+# Many apps are thin shells: the visible window is one process, while network
+# work (WinGet updates, package engines, elevators, self-updaters, crash
+# reporters) is done by sibling executables.  Blocking only the shell leaves
+# the helpers online, so the UI adds them to the same block group.
+
+RELATED_MAX = 8
+
+_RELATED_LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,10})+$")
+_RELATED_SKIP_DIRS = {
+    "node_modules", ".git", "__pycache__", "cache", "caches", "logs",
+    "locales", "locale", "temp", "tmp", "crashpad", "microsoft.ui.xaml",
+    "runtimes",
+}
+# Generic helper names that belong to many unrelated products.  Block rules
+# match NT device paths by file name, so auto-adding one of these could cut an
+# unrelated program on the same machine; users can still add them manually.
+_RELATED_GENERIC = {
+    "createdump.exe", "gsudo.exe", "restartagent.exe", "crashpad_handler.exe",
+    "setup.exe", "update.exe", "updater.exe", "upgrade.exe", "installer.exe",
+    "install.exe", "helper.exe", "service.exe", "agent.exe", "launcher.exe",
+    "uninstall.exe", "unins000.exe", "node.exe", "python.exe", "pythonw.exe",
+    "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "rundll32.exe",
+    "regsvr32.exe", "msiexec.exe", "dotnet.exe", "msedgewebview2.exe",
+    "dxsetup.exe", "unwise.exe", "aria2c.exe", "psexec.exe", "psexec64.exe",
+    "openconsole.exe", "conpty_bridge.exe",
+}
+_RELATED_SKIP_PREFIXES = (
+    "unins", "uninstall", "unwise", "vcredist", "vc_redist", "dotnetfx",
+    "dxsetup", "dxwebsetup", "oalinst", "netpicker",
+)
+
+
+def _norm_real(path: str) -> str:
+    try:
+        return os.path.normcase(os.path.realpath(path))
+    except OSError:
+        return os.path.normcase(os.path.abspath(path))
+
+
+def _related_dir_is_shared(exe_dir: str) -> bool:
+    """True for folders where unrelated programs live side by side."""
+    nd = _norm_real(exe_dir)
+    _drive, tail = os.path.splitdrive(nd)
+    if tail in ("\\", "/", ""):
+        return True
+    exact: set[str] = set()
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData",
+                "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+        val = os.environ.get(env)
+        if val:
+            exact.add(_norm_real(val))
+    home = os.path.expanduser("~")
+    for sub in ("", "Desktop", "Downloads", "Documents"):
+        exact.add(_norm_real(os.path.join(home, sub)))
+    if nd in exact:
+        return True
+    sysroot = _norm_real(os.environ.get("SystemRoot", r"C:\Windows"))
+    return nd == sysroot or nd.startswith(sysroot + os.sep)
+
+
+def _related_install_root(app_path: str) -> str | None:
+    """Best-effort product root for an exe (the app dir, or one/two levels up
+    when the parent folder is clearly named after the same product)."""
+    exe_dir = os.path.dirname(app_path)
+    if not exe_dir or not os.path.isdir(exe_dir) or _related_dir_is_shared(exe_dir):
+        return None
+    brand = re.split(r"[._\-\s]+", os.path.splitext(os.path.basename(app_path))[0].lower())[0]
+    root = exe_dir
+    if len(brand) >= 3:
+        cur = exe_dir
+        for _ in range(2):
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur or _related_dir_is_shared(parent):
+                break
+            try:
+                pnames = [e.name.lower() for e in os.scandir(parent)
+                          if e.is_file(follow_symlinks=False) and e.name.lower().endswith(".exe")]
+            except OSError:
+                break
+            if len(pnames) > 30:
+                break
+            hit = (brand in os.path.basename(parent).lower()
+                   or any(n.startswith(brand) for n in pnames))
+            if not hit:
+                break
+            root = parent
+            cur = parent
+    return root
+
+
+def find_related_executables(app_path: str, limit: int | None = None) -> list[str]:
+    """Find helper executables shipped with the same product as app_path.
+
+    Heuristics: start at the app's directory, climb to the product root when
+    the parent is clearly the same product, scan that root up to two levels
+    deep, skip uninstallers/installers/generic tools/locale folders and
+    de-duplicate by file name (block rules match by file name in the kernel).
+    """
+    if limit is None:
+        limit = RELATED_MAX
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = RELATED_MAX
+    if limit <= 0 or not app_path:
+        return []
+    app = os.path.abspath(str(app_path))
+    exe_dir = os.path.dirname(app)
+    if not exe_dir or not os.path.isfile(app):
+        return []
+    root = _related_install_root(app)
+    if not root:
+        return []
+
+    app_low = os.path.basename(app).lower()
+    same_norm = os.path.normcase(exe_dir)
+    cands: list[tuple[int, int, str, str]] = []
+
+    def add_dir(folder: str, depth: int) -> None:
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        for ent in entries:
+            try:
+                if not ent.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            low = ent.name.lower()
+            if not low.endswith(".exe"):
+                continue
+            if (low == app_low or low in _RELATED_GENERIC
+                    or low.startswith(_RELATED_SKIP_PREFIXES)
+                    or low.endswith("setup.exe") or low.endswith("_installer.exe")
+                    or low.endswith("-installer.exe") or "redist" in low):
+                continue
+            cands.append((0 if os.path.normcase(folder) == same_norm else 1, depth, low, ent.path))
+
+    add_dir(exe_dir, 0)
+    if os.path.normcase(root) != same_norm:
+        add_dir(root, 0)
+    queue: list[tuple[str, int]] = []
+    try:
+        queue = [(e.path, 1) for e in os.scandir(root) if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        queue = []
+    seen_dirs = 0
+    while queue and seen_dirs < 120:
+        folder, depth = queue.pop(0)
+        seen_dirs += 1
+        base = os.path.basename(folder)
+        if base.lower() in _RELATED_SKIP_DIRS or _RELATED_LOCALE_RE.match(base):
+            continue
+        if os.path.normcase(folder) == same_norm:
+            continue
+        add_dir(folder, depth)
+        if depth < 2:
+            try:
+                for ent in os.scandir(folder):
+                    if ent.is_dir(follow_symlinks=False):
+                        queue.append((ent.path, depth + 1))
+            except OSError:
+                pass
+
+    out: list[str] = []
+    names: set[str] = set()
+    for _same, _depth, low, path in sorted(cands):
+        if low in names:
+            continue
+        names.add(low)
+        out.append(path)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def add_blocked_with_related(
+    blocked: list[dict],
+    app_path: str,
+    *,
+    exclude_keys: set[str] | None = None,
+    max_related: int | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Add app_path (if missing) plus its helper executables to a block list.
+
+    Returns (new_blocked, added_entries).  Already-blocked entries are kept;
+    missing helpers are still back-filled for an already-blocked main app.
+    """
+    app = str(app_path or "")
+    app_key = _norm_key(app)
+    out = [dict(e) for e in blocked]
+    existing = {_norm_key(e.get("app", "")): e for e in out}
+    added: list[dict] = []
+    if app_key and app_key not in existing:
+        entry = {"app": app, "name": Path(app).stem}
+        out.append(entry)
+        existing[app_key] = entry
+        added.append(entry)
+
+    limit = RELATED_MAX if max_related is None else max(0, int(max_related))
+    skip = set(existing.keys())
+    if exclude_keys:
+        skip |= {_norm_key(k) for k in exclude_keys if str(k or "").strip()}
+    skip.add(app_key)
+    count = 0
+    for rel in find_related_executables(app, limit=max(limit, 1) + len(skip)):
+        if count >= limit:
+            break
+        key = _norm_key(rel)
+        if not key or key in skip:
+            continue
+        entry = {"app": rel, "name": Path(rel).stem, "related": True, "group": app}
+        out.append(entry)
+        existing[key] = entry
+        added.append(entry)
+        skip.add(key)
+        count += 1
+    return out, added
+
+
+def remove_blocked_cascade(blocked: list[dict], app: str) -> tuple[list[dict], list[dict]]:
+    """Remove app from the block list; if it is a main entry, also remove the
+    helpers that were auto-added with it.  Returns (kept, removed_entries)."""
+    key = _norm_key(app)
+    kept: list[dict] = []
+    removed: list[dict] = []
+    for e in blocked:
+        ekey = _norm_key(e.get("app", ""))
+        if ekey == key or (e.get("related") and _norm_key(e.get("group", "")) == key):
+            removed.append(e)
+        else:
+            kept.append(e)
+    return kept, removed
 
 
 # ---------------------------------------------------------------------------
@@ -659,17 +912,37 @@ def blocked_apps_with_status(blocked_entries: list[dict] | None = None) -> list[
                     continue
         except Exception:
             running = {}
+    names: dict[str, str] = {}
+    for e in entries:
+        key = _norm_key(e.get("app", ""))
+        if key:
+            names[key] = str(e.get("name") or Path(str(e.get("app") or "")).stem)
     out = []
     for e in entries:
         app = str(e.get("app") or "")
         pids = running.get(_norm_key(app), [])
+        name = str(e.get("name") or Path(app).stem)
+        related = bool(e.get("related"))
+        group = str(e.get("group") or "")
+        group_name = names.get(_norm_key(group), "") or (Path(group).stem if group else "")
         out.append({
             "path": app,
-            "name": str(e.get("name") or Path(app).stem),
+            "name": name,
             "running": bool(pids),
             "pidCount": len(pids),
+            "related": related,
+            "group": group,
+            "groupName": group_name,
         })
-    out.sort(key=lambda x: (not x["running"], str(x["name"]).lower()))
+
+    def _sort_key(x: dict):
+        own = str(x.get("name") or "").lower()
+        if x.get("related"):
+            anchor = (str(x.get("groupName") or "") or Path(str(x.get("group") or "")).stem).lower()
+            return (anchor, 1, not x.get("running"), own)
+        return (own, 0, not x.get("running"), own)
+
+    out.sort(key=_sort_key)
     return out
 
 

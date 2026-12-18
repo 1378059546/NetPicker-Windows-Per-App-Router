@@ -248,6 +248,14 @@ Rule {
 > `64F3C30C8C3EA1AF` 与 Qt GUI `BDD4E17B46F669F6`，原 4 条分流规则与 4 条断网规则自动加载并合并下发
 > （共 8 条），界面实时显示真实连接与速率曲线；详见 `docs/wfp-compat-matrix.md` 的“应用断网
 > （FwpsFlowAbort）+ Qt/FluentWinUI3 GUI（2026-12-18）”。
+>
+> 进度（2026-12-18，关联进程自动打包）：解决“断网只断外壳”的问题——UniGetUI.Avalonia.exe 只是
+> 外壳，WinGet 更新检查由系统进程 `WindowsPackageManagerServer.exe` 联网完成。`netpicker_core`
+> 新增 `find_related_executables`（从应用目录/产品根目录最多两级扫描同产品辅助 exe，跳过卸载器/
+> 通用工具/语言目录/共享目录，按文件名去重，最多 8 个）、`add_blocked_with_related` 与
+> `remove_blocked_cascade`；`netpicker_qt` 断网时自动把关联程序加入同一断网组（`blocked_apps.json`
+> 记录 `related`/`group`，规则预算 32 条不足时优先主程序并提示），拖回主程序时级联恢复；BlockPage
+> 显示“关联”标记与“随 <主程序> 加入”，文案说明关联打包规则。
 
 ---
 

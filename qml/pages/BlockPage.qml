@@ -59,7 +59,7 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: "把左侧应用拖到右侧，立即切断该应用的全部联网（包含已经建立的连接）；把右侧应用拖回左侧即可恢复联网。也可以把 .exe / .lnk 文件从资源管理器直接拖到右侧。"
+                    text: "把左侧应用拖到右侧，立即切断它及关联进程（更新器、辅助程序、WinGet 组件等）的全部联网并中止既有连接；拖回即可恢复。也可从资源管理器拖入 .exe/.lnk。"
                     color: Theme.dim
                     font.family: Theme.font
                     font.pixelSize: 12
@@ -259,7 +259,7 @@ Item {
                     id: rightCard
                     anchors.fill: parent
                     title: "已断网应用"
-                    subtitle: "全部网络访问已被内核阻断，拖回左侧恢复"
+                    subtitle: "已包含关联进程，全部网络访问被内核阻断；拖回左侧恢复"
                     icon: "\uE72E"
                     iconColor: Theme.red
 
@@ -346,7 +346,24 @@ Item {
                                             font.pixelSize: 13
                                             font.weight: Font.DemiBold
                                             elide: Text.ElideRight
-                                            Layout.maximumWidth: 150
+                                            Layout.maximumWidth: modelData.related ? 118 : 140
+                                        }
+                                        Rectangle {
+                                            visible: modelData.related === true
+                                            implicitWidth: 32
+                                            implicitHeight: 18
+                                            radius: 5
+                                            color: Theme.rgba(Theme.accent, 0.16)
+                                            border.width: 1
+                                            border.color: Theme.rgba(Theme.accent, 0.3)
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "关联"
+                                                color: Theme.accentHi
+                                                font.family: Theme.font
+                                                font.pixelSize: 10
+                                                font.weight: Font.Medium
+                                            }
                                         }
                                         Rectangle {
                                             implicitWidth: 46
@@ -364,7 +381,9 @@ Item {
                                     }
                                     Text {
                                         Layout.fillWidth: true
-                                        text: modelData.path
+                                        text: modelData.related
+                                              ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.path)
+                                              : modelData.path
                                         color: Theme.muted
                                         font.family: Theme.font
                                         font.pixelSize: 11
@@ -389,7 +408,7 @@ Item {
                         Layout.fillWidth: true
                         glyph: "\uE72E"
                         title: "断网列表为空"
-                        hint: "把左侧应用拖到这里，或把 .exe / .lnk 文件直接拖进本区域，即可立即切断该应用的网络。"
+                        hint: "把左侧应用拖到这里，或把 .exe / .lnk 文件直接拖进本区域，即可立即切断该应用及其关联进程的网络。"
                     }
                 }
 

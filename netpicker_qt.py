@@ -677,10 +677,11 @@ class NetPickerBackend(QObject):
                         rule = self._split_rule_for(app, adapter)
                         split = [r for r in split if core._norm_key(r.get("app", "")) != core._norm_key(app)]
                         split.append(rule)
-                        if core._norm_key(app) in blocked_keys:
-                            blocked = [e for e in blocked if core._norm_key(e.get("app", "")) != core._norm_key(app)]
-                            blocked_keys.discard(core._norm_key(app))
-                            removed_block += 1
+                        key = core._norm_key(app)
+                        if key in blocked_keys:
+                            blocked, removed_entries = core.remove_blocked_cascade(blocked, app)
+                            blocked_keys = {core._norm_key(e.get("app", "")) for e in blocked}
+                            removed_block += len(removed_entries)
                         added += 1
                     if added == 0:
                         self._post("busy", False)
@@ -777,8 +778,11 @@ class NetPickerBackend(QObject):
             try:
                 with self._ops_lock:
                     blocked = core.load_blocked()
-                    blocked_keys = {core._norm_key(e.get("app", "")) for e in blocked}
-                    added = 0
+                    split = core.load_rules()
+                    split_keys = {core._norm_key(r.get("app", "")) for r in split}
+                    seen_req: set[str] = set()
+                    added: list[dict] = []
+                    limited = False
                     for p in paths:
                         app = core.normalize_app_path(p)
                         if not app:
@@ -790,24 +794,70 @@ class NetPickerBackend(QObject):
                         if not os.path.isfile(app):
                             raise RuntimeError(f"文件不存在: {app}")
                         key = core._norm_key(app)
-                        if key in blocked_keys:
+                        if key in seen_req:
                             continue
-                        blocked.append({"app": app, "name": Path(app).stem})
-                        blocked_keys.add(key)
-                        added += 1
-                    if added == 0:
+                        seen_req.add(key)
+                        # Step 1: add the main entry itself (or keep existing one).
+                        out, added_main = core.add_blocked_with_related(
+                            blocked, app, exclude_keys=split_keys, max_related=0,
+                        )
+                        combined_len = len(core.merge_rules(split, out))
+                        if combined_len > core.MAX_RULES:
+                            raise RuntimeError(
+                                f"规则数量超过驱动上限 {core.MAX_RULES}，请先移除部分断网或分流应用"
+                            )
+                        # Step 2: bundle helper executables shipped with the same app,
+                        # bounded by the remaining driver rule budget.
+                        existing_keys = {core._norm_key(e.get("app", "")) for e in out}
+                        wanted = [
+                            r for r in core.find_related_executables(app, limit=core.RELATED_MAX * 2)
+                            if core._norm_key(r) not in existing_keys
+                            and core._norm_key(r) not in split_keys
+                            and core._norm_key(r) != key
+                        ]
+                        room = max(0, core.MAX_RULES - combined_len)
+                        take = min(len(wanted), room, core.RELATED_MAX)
+                        if take < len(wanted):
+                            limited = True
+                        out, added_rel = core.add_blocked_with_related(
+                            out, app, exclude_keys=split_keys, max_related=take,
+                        )
+                        blocked = out
+                        added.extend(added_main)
+                        added.extend(added_rel)
+                    if not added:
                         self._post("busy", False)
-                        self._post("status", "所选应用已在断网列表中")
+                        self._post("status", "所选应用及其关联进程已在断网列表中")
                         return
-                    split = core.load_rules()
-                    combined = self._apply_lists(split, blocked, push=True)
+                    self._apply_lists(split, blocked, push=True)
                 self._post("split", self._split)
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
                 self._post("refresh_all")
-                names = "、".join(Path(e.get("app", "")).stem for e in blocked[-added:])
-                self._post("status", f"已切断联网: {names}（新连接与已有连接均已阻断）")
-                self._toast(f"已切断 {names} 的联网", "danger")
+                main_names = [e["name"] for e in added if not e.get("related")]
+                rel_names = [e["name"] for e in added if e.get("related")]
+                note = f"（受 {core.MAX_RULES} 条规则上限限制，部分关联程序未加入）" if limited else ""
+                if main_names and rel_names:
+                    shown = "、".join(rel_names[:5]) + (" 等" if len(rel_names) > 5 else "")
+                    self._post(
+                        "status",
+                        f"已切断联网: {'、'.join(main_names)}，并自动加入 {len(rel_names)} 个关联程序（{shown}）{note}",
+                    )
+                    self._toast(
+                        f"已切断 {'、'.join(main_names[:2])}{' 等' if len(main_names) > 2 else ''} 及 {len(rel_names)} 个关联程序的联网",
+                        "danger",
+                    )
+                elif rel_names:
+                    shown = "、".join(rel_names[:5]) + (" 等" if len(rel_names) > 5 else "")
+                    self._post(
+                        "status",
+                        f"已自动加入 {len(rel_names)} 个关联程序: {shown}{note}",
+                    )
+                    self._toast(f"已自动加入 {len(rel_names)} 个关联程序并切断联网", "danger")
+                else:
+                    names = "、".join(main_names)
+                    self._post("status", f"已切断联网: {names}（新连接与已有连接均已阻断）{note}")
+                    self._toast(f"已切断 {names} 的联网", "danger")
             except Exception as e:
                 self._log_error("block_apps", e)
                 self._post("busy", False)
@@ -820,16 +870,21 @@ class NetPickerBackend(QObject):
             self._post("busy", True)
             try:
                 with self._ops_lock:
-                    key = core._norm_key(app)
-                    blocked = [e for e in core.load_blocked() if core._norm_key(e.get("app", "")) != key]
+                    blocked, removed = core.remove_blocked_cascade(core.load_blocked(), app)
                     split = core.load_rules()
-                    combined = self._apply_lists(split, blocked, push=self._active)
+                    self._apply_lists(split, blocked, push=self._active)
                 self._post("split", self._split)
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
                 self._post("refresh_all")
-                self._post("status", f"已恢复联网: {Path(app).stem}")
-                self._toast(f"已恢复 {Path(app).stem} 的联网", "success")
+                base_name = Path(app).stem
+                extra = max(0, len(removed) - 1)
+                if extra:
+                    self._post("status", f"已恢复联网: {base_name} 及 {extra} 个关联程序")
+                    self._toast(f"已恢复 {base_name} 及其 {extra} 个关联程序的联网", "success")
+                else:
+                    self._post("status", f"已恢复联网: {base_name}")
+                    self._toast(f"已恢复 {base_name} 的联网", "success")
             except Exception as e:
                 self._log_error("unblock_app", e)
                 self._post("busy", False)
@@ -1229,6 +1284,10 @@ class NetPickerBackend(QObject):
         ]
         self._blocked = [
             {"app": r"D:\Apps\Thunder\Thunder.exe", "name": "Thunder"},
+            {"app": r"D:\Apps\Thunder\ThunderUpdater.exe", "name": "ThunderUpdater",
+             "related": True, "group": r"D:\Apps\Thunder\Thunder.exe"},
+            {"app": r"D:\Apps\Thunder\ThunderHelper.exe", "name": "ThunderHelper",
+             "related": True, "group": r"D:\Apps\Thunder\Thunder.exe"},
             {"app": r"C:\Program Files\Telegram Desktop\Telegram.exe", "name": "Telegram"},
         ]
         self._running_apps = [
@@ -1240,8 +1299,14 @@ class NetPickerBackend(QObject):
             {"path": r"D:\Apps\PotPlayer\PotPlayerMini64.exe", "name": "PotPlayerMini64", "running": True, "pidCount": 1},
         ]
         self._blocked_apps = [
-            {"path": r"D:\Apps\Thunder\Thunder.exe", "name": "Thunder", "running": True, "pidCount": 1},
-            {"path": r"C:\Program Files\Telegram Desktop\Telegram.exe", "name": "Telegram", "running": False, "pidCount": 0},
+            {"path": r"D:\Apps\Thunder\Thunder.exe", "name": "Thunder", "running": True, "pidCount": 1,
+             "related": False, "group": "", "groupName": ""},
+            {"path": r"D:\Apps\Thunder\ThunderUpdater.exe", "name": "ThunderUpdater", "running": True, "pidCount": 1,
+             "related": True, "group": r"D:\Apps\Thunder\Thunder.exe", "groupName": "Thunder"},
+            {"path": r"D:\Apps\Thunder\ThunderHelper.exe", "name": "ThunderHelper", "running": False, "pidCount": 0,
+             "related": True, "group": r"D:\Apps\Thunder\Thunder.exe", "groupName": "Thunder"},
+            {"path": r"C:\Program Files\Telegram Desktop\Telegram.exe", "name": "Telegram", "running": False, "pidCount": 0,
+             "related": False, "group": "", "groupName": ""},
         ]
         self._connections = [
             {"pid": 1001, "name": "chrome.exe", "path": "", "local": "10.77.0.2:51422", "local_ip": "10.77.0.2", "remote": "142.250.72.14:443", "state": "Established", "proto": "TCP"},
