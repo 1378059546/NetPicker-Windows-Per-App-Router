@@ -239,18 +239,41 @@
 
 宿主机部署后状态（2026-12-18 09:58）：驱动 `94645EA59F03ACC6` 与 GUI `7BA9CB8F2BB80AC8` 已部署到两个 dist 目录；服务 Running；OutboundGuard V4/V6 filters 存在；新 GUI 自动加载 4 条规则 `mode=1`、`cutoff_v4=1`（USB 已禁用），注册表 blob 4 条 `mode 1`；`packetsBlocked` 持续增长（Edge 被阻断）；无 `gui.log`；默认路由/联网正常。TIM 旧进程（PID 8788，启动于 09:19）仍保留修复前创建的显式绑定 socket `192.168.2.47:54271`，需完全退出并重启 TIM 后按新规则阻断；未由脚本强制关闭用户 IM。
 
+### 应用断网（FwpsFlowAbort）+ Qt/FluentWinUI3 GUI（2026-12-18，VM + 宿主机）
+
+目标：Tkinter GUI 替换为商业级 Qt Quick（PySide6 6.12.1 + `FluentWinUI3` 深色主题，原生窗口边框，三页：应用分流 / 应用断网 / 设置）；新增“应用断网”Tab：把左侧“本机应用”拖到右侧“已断网应用”立即切断该应用全部联网（含已建立的 TCP/UDP 连接），拖回即可恢复；支持从资源管理器拖入 `.exe`/`.lnk` 与“手动选择”对话框。
+
+实现：
+- 驱动（`driver/callout.c` / `driver.c` / `driver.h`）：`SET_RULES` 接受零目标 strict 规则（`ifLuid=0`、v4/v6 目标为 0），`ALE_AUTH_CONNECT_V4/V6` 对零目标规则命中即 `FWP_ACTION_BLOCK`（新 TCP 连接被拒、新 UDP 首包被阻断）；`NpAbortBlockedFlows` 使用 `FwpsFlowAbort0` 对已跟踪的既有 TCP/UDP 流按应用中止；规则计数/状态统计正常。构建产物 `build\poc0\NetPickerWfp.sys` SHA256 前缀 `64F3C30C8C3EA1AF`。
+- 用户态：`netpicker_core.py`（规则/断网持久化，`C:\ProgramData\NetPicker\blocked_apps.json`；`merge_rules` 将分流规则与断网零目标规则合并、上限 32 条、同应用以断网优先；看门狗 180ms；`TrayIcon`；`NetPickerAutostart` 计划任务 `--minimized`；网卡/IP 变化 `apply_cutoff` 自动跟随新主 IP）；`netpicker_qt.py`（`NetPickerBackend` 属性/槽；`QFileDialog` 使用 `DontUseNativeDialog`）；`netpicker_main.py`（入口、QML 资源查找、管理员重启、单实例互斥 `Global\NetPickerGuiSingleton_v1`）；`qml/`（Qt Quick 界面，`SparkChart` 自绘曲线，不依赖 QtCharts）。
+- 拖放：内部拖拽为 QML `Drag.Automatic` + `text/plain` 的 `np:block:`/`np:unblock:` 标记；外部文件 URL 由后端 `_urls_to_paths` 转为本地路径；`BlockPage.qml` 的 DropArea 同时接受外部 URL（`Qt.CopyAction`）与内部拖拽（`Qt.MoveAction`）。
+- 打包：`build/gui-spec/NetPicker.spec` 打包 `qml/`、`assets/FBI.ico` 与 PySide6 `qml/` 模块；冻结产物 `build\gui-dist\NetPicker.exe` SHA256 前缀 `BDD4E17B46F669F6`（174,845,340 字节），部署到 `dist\NetPicker-v2\NetPicker.exe` 与 `dist\NetPickerWFP\NetPicker.exe`。
+
+| 场景 | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 应用断网（VM） | 先建立 TCP/UDP 流，再下发零目标规则 | PASS | 既有 TCP 被中止（`ConnectionResetError 10054`）；新 TCP `10013`；新 UDP 超时；既有 UDP 停止收发；解除断网后 TCP 恢复；`rulectl status` 计数正常 |
+| 断网/分流合并逻辑 | 临时状态目录逻辑探针 | PASS | 2 条分流 + 2 条断网（含与分流重叠的 A）：A 仅保留零目标断网规则、C 保留分流，共 3 条；零目标规则序列化为 `ifLuid=0, v4=0, mode=1, proto=both` |
+| Qt GUI 渲染 | 冻结 exe 从独立临时目录运行 `--demo --page 0/1/2 --screenshot` | PASS | 三页截图正常；`%TEMP%\netpicker-qml.log` 无 QML 警告 |
+| Qt GUI 宿主机实跑 | 部署新驱动/新 exe 并启动 `dist\NetPicker-v2\NetPicker.exe` | PASS | 进程存活、无崩溃日志；`rulectl status` `rulesLoaded=1`（4 条规则，driverVersion 2）；界面加载 4 条 strict 规则、默认选中规则所用 USB 网卡 `192.168.100.100`、显示真实连接（msedge.exe 等）与实时速率曲线 |
+| 拖拽交互（宿主机，真实鼠标事件） | `build\qt_drag_test.py`、`build\qt_drag_url_test.py`（demo 后端记录调用） | PASS | 左→右触发 `blockApp(<path>)`，右→左触发 `unblockApp(<path>)`；外部 `file:///` 文件拖到断网右侧触发 `blockApps(...)`、拖到分流列表触发 `addApps(...)` |
+| 断网列表实机持久化 | 宿主通过界面断网 4 个 Adobe 后台服务后重启 GUI 到最终构建 | PASS | `blocked_apps.json` 4 条被自动加载并与 4 条分流规则合并为 8 条下发（`RuleSetV1.ruleCount=8`），界面显示 分流应用 4 / 断网应用 4 / 生效规则 8/32 |
+| 手动选择对话框 | 源码全量 GUI 测试调用 `pickApps("split")` 并自动关闭 | PASS | `DontUseNativeDialog` 下对话框正常打开/关闭，`pickApps` 返回，faulthandler 日志 0 字节；修复前 native 对话框反复记录 `Windows fatal exception: code 0x8001010e` |
+| 单实例 | 进程 A 持锁时进程 B 调用 `_acquire_single_instance()` | PASS | B 返回 False 并立即找到已有窗口；`--demo`/`--screenshot` 不占用单实例锁 |
+
+宿主机部署后状态（2026-12-18 11:42）：`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；驱动 `64F3C30C8C3EA1AF` 与 Qt GUI `BDD4E17B46F669F6` 已部署到两个 dist 目录（旧文件备份 `backup\host-20261218-1124\`）；`rules.json` 4 条 strict 分流规则保持不变，另有 4 条断网规则（Adobe 后台服务，界面操作写入 `blocked_apps.json`），合并后 8 条规则已下发（`RuleSetV1.ruleCount=8`），界面显示“分流应用 4 / 断网应用 4 / 生效规则 8/32”；无崩溃/QML 日志；宿主机网卡/路由/防火墙配置未改动。
+
 ## 关键实现说明（影响可用性）
 
 - `ALE_BIND_REDIRECT` 需要 **可写层数据**：使用 `FwpsAcquireClassifyHandle0` + `FwpsAcquireWritableLayerDataPointer0` + `FwpsApplyModifiedLayerData0`。直接写 `LayerData` 不生效（已修复）。
 - bind 改写范围：`compat` 仅 wildcard bind（`0.0.0.0` / `::`）；`strict` 额外改写显式单播 bind（v4 跳过 `127/8`、组播、广播、`169.254/16`；v6 跳过 `::1`、`ff00::/8`、`fe80::/10`）。**bind 层仅处理 UDP**：TCP 的 bind（尤其是隐式 loopback bind）不改写，避免破坏进程内 socketpair。
 - `ALE_CONNECT_REDIRECT` 只改本地源地址（`FWPS_CONNECT_REQUEST0->localAddressAndPort`），远端不动，因此不需要代理/redirect handle；只对 TCP 生效，承担全部 TCP 源地址选择。loopback 流（本地或远端为 `127/8`、`::1`、`::ffff:127/8`）直接放行不改写。V4/V6 同语义。
 - **Fail-closed 在 `ALE_AUTH_CONNECT_V4/V6` 落地**：重定向层不能阻断；命中规则的绑定应用在 `cutoff=1`（目标网卡不可用）、规则缺少对应地址族目标、或新建流程的本地地址不等于规则目标地址时被阻断（TCP `connect` / UDP 首包），不会回落到默认网卡。非绑定应用、loopback 以及防火墙决定都不受影响（未阻断时不改 `actionType`）。`strict` 负责把显式 UDP bind 改写到目标地址；`compat` 不改写显式 bind，但错源流程会被本地地址检查阻断（fail-closed 而非回退）。GUI 新建规则默认 `strict`，并支持在应用列表切换严格/兼容。
-- GUI 每秒 tick 驱动实时监控 + `_sync_cutoff`：目标地址消失/网卡禁用 → `cutoff=1` 下发阻断；恢复 → `cutoff=0`；仅变化时重推，失败自动重试；关闭窗口清空驱动规则与注册表 blob（保留 `rules.json`）。
+- Qt GUI 后台看门狗（180ms，与编辑/下发共用 `_ops_lock`）驱动实时监控 + `apply_cutoff`：目标地址消失/网卡禁用 → 对应地址族 cutoff 下发阻断；恢复 → `cutoff=0`；网卡主 IP 变化时自动跟随新地址；规则/断网列表变化仅签名不同才重推，失败自动重试。关闭窗口按设置驻留托盘或确认退出，退出时清空驱动规则与注册表 blob（保留 `rules.json` / `blocked_apps.json`）。
 - 服务化：`wfp_setup.exe install-service` 注册 `NetPickerWfpAgent`（LocalSystem、自动启动、依赖驱动服务），服务内保持动态 BFE 会话（注册 8 个 callout + 8 个 filter）并在 BFE 重启后自愈；规则表同时持久化到 `HKLM\SOFTWARE\NetPicker\RuleSetV1`，开机自动重放（回放失败每 2s 重试，直到驱动设备就绪）。
 - 匹配支持：文件名（大小写不敏感）或完整路径/路径后缀匹配（兼容 `C:\...` 与 `\Device\HarddiskVolume...\...` 形态的后缀比对）；`*` 仅用于调试。
 - 规则控制面：`rulectl.py add-rule/remove-rule/list-rules/refresh`，状态在 `%ProgramData%\NetPicker\rules.json`；`refresh` 重新解析接口别名对应的 IPv4（NIC 变更后手动触发）。
 - 当前规则来源：`SET_RULES`（最多 32 条，首条命中即应用）+ `SET_TARGET_V4`（PoC-1 兼容回退）。
-- `wfp_setup.exe` 需与驱动同版本重建：新增 connect redirect 的 callout/filter 注册；旧版 `wfp_setup.exe` 只挂 bind 层。
+- `wfp_setup.exe` 需与驱动同版本重建：新增 connect redirect / ALE_AUTH_CONNECT / outbound guard 的 callout/filter 注册；旧版 `wfp_setup.exe` 只挂 bind 层。断网规则为零目标 strict 规则（`ifLuid=0`、v4/v6 目标 0），与分流规则共用 `SET_RULES`（上限 32 条），驱动在 `ALE_AUTH_CONNECT` 阻断新流并用 `FwpsFlowAbort0` 中止已跟踪的既有流。
 
 ## 待测矩阵（未完成）
 
@@ -272,11 +295,12 @@
 
 ## 已知限制
 
-- 规则携带具体地址：网卡 IP 变化后，GUI 会在下一次 tick 将旧目标视为不可用并 fail-closed；要恢复放行需重新添加规则或 `rulectl.py refresh`（仅接口别名规则）。当前没有“自动把规则目标改成新 IP”的跟随逻辑。
+- 规则携带具体地址：Qt GUI 看门狗会在网卡主 IP 变化后把规则目标自动更新为新地址并恢复放行（旧源地址的旧连接仍被守卫阻断，需重启应用）；`rulectl.py refresh` 仅用于无 GUI 时的接口别名刷新。
 - 双栈规则需要同时带 v4/v6 目标；只有一族的规则会让另一族被 fail-closed 阻断（这是有意行为，避免从默认网卡泄漏）。
 - 链路本地 IPv6（`fe80::/10`）显式 bind 在 strict 下不改写（scope id 处理未实现）；全局/ULA 地址与 connect 重定向可用。
 - connect 级重定向仅 TCP；UDP 出口依赖 bind（显式 bind 需 `strict`）。
 - 无 UWP/AppContainer 包身份匹配（`MATCH_UWP_PFN` 结构已预留，未实现）；UWP 真实校验需要交互桌面。
 - 未做签名/发布级安装包（当前 test-sign + 手工 `sc create` + `install-service`）；IOCTL 安全描述符仍为 PoC 宽松策略。
-- GUI 的拖拽/按钮交互未在隔离 VM 的 session 0 中自动化验证；VM 验证覆盖启动自动加载、每秒刷新、cutoff 同步、优雅关闭与驱动计数，拖拽绑定逻辑由同一 `rulectl._normalize_rule`/`_push_rules` 路径承担。
+- 应用断网的“既有流中止”仅覆盖驱动已跟踪的流（建立/授权时记入流表）；已存在但未被跟踪的 UDP 流可能要到下一次首包/授权才被阻断；断网列表与分流规则合计上限 32 条。
+- Qt GUI 的拖拽/对话框交互已在宿主机通过真实鼠标事件与源码全量测试验证（VM 无交互桌面），未在 VM session 0 中自动化；VM 验证覆盖驱动零目标规则阻断、既有流中止、解除恢复与持久化合并逻辑。
 - 重启回放时注册表 blob 的 `cutoff` 按设计归零，开机到 GUI 打开之间不会保持“网卡不可用即阻断”；GUI 打开后立即重算。

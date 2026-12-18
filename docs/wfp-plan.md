@@ -236,6 +236,18 @@ Rule {
 > 2）GUI 新规则默认 `strict`，应用列表新增“模式”列与“切换严格/兼容”按钮；宿主 `rules.json` 全部切为
 > `strict`。VM 验证见 `docs/wfp-compat-matrix.md` 的 2026-12-18 小节；宿主机已部署新驱动/GUI（规则 4 条
 > `mode=1`、`cutoff_v4=1` 推送成功），TIM 需完全退出重启以清掉旧的显式绑定 socket。
+>
+> 进度（2026-12-18，Qt 商业级 GUI + 应用断网 Tab + `FwpsFlowAbort0`）：GUI 从 Tkinter 重写为
+> PySide6 + Qt Quick（FluentWinUI3 深色主题，原生边框，三页：应用分流 / 应用断网 / 设置；自绘
+> `SparkChart` 实时曲线；系统托盘；单实例互斥）。新增“应用断网”Tab：左侧本机应用拖到右侧即切断
+> 该应用全部联网，拖回恢复；支持外部 `.exe/.lnk` 拖入与对话框手动选择；断网列表独立持久化到
+> `C:\ProgramData\NetPicker\blocked_apps.json`，与分流规则合并下发为零目标 strict 规则（每应用一条，
+> 总规则上限 32；同一应用加入分流时自动解除断网）。驱动新增 `FwpsFlowAbort0` 流程中止与零目标规则
+> （`ifLuid=0`/目标地址 0）匹配，在 `ALE_AUTH_CONNECT` 层阻断新流，并中止既有 TCP/UDP 流；VM 验证
+> 既有 TCP `10054`、新 TCP `10013`、新 UDP 超时、既有 UDP 立即停止、解除后恢复。宿主机已部署新驱动
+> `64F3C30C8C3EA1AF` 与 Qt GUI `BDD4E17B46F669F6`，原 4 条分流规则与 4 条断网规则自动加载并合并下发
+> （共 8 条），界面实时显示真实连接与速率曲线；详见 `docs/wfp-compat-matrix.md` 的“应用断网
+> （FwpsFlowAbort）+ Qt/FluentWinUI3 GUI（2026-12-18）”。
 
 ---
 
@@ -250,8 +262,9 @@ Rule {
 | 网卡拔线/断链瞬间（既有 socket/TCP 流） | 内核出站守卫立即阻断，零看门狗窗口，不从其它网卡泄漏 |
 | 改绑到另一网卡/无 LUID | 旧源地址发出即被守卫阻断；绑回原目标或清空规则后恢复 |
 | 网卡恢复/IP 回来/同网卡 IP 变化 | 自动恢复 `cutoff=0` 并跟随新主 IP，新连接走新地址；旧 IP 旧连接仍需重启应用 |
-| 关闭 GUI | 默认清空驱动规则与注册表 blob，系统立即恢复默认行为；`rules.json` 保留 |
+| 关闭 GUI | 勾选“关闭窗口时最小化到托盘”时仅隐藏并保持规则；未勾选或托盘“退出并释放规则”时清空驱动规则与注册表 blob，`rules.json`/`blocked_apps.json` 保留 |
 | 托盘驻留 | 开启后关闭仅隐藏，规则持续生效；托盘“退出并释放规则”清空驱动规则并退出 |
+| 应用断网（`blocked_apps.json`） | 拖入断网列表 / 拖回恢复 | 立即中止既有 TCP/UDP 流并阻断新流（零目标规则），恢复后解除；分流与断网合计 ≤ 32 条规则 |
 | loopback/本机 IPC | 不受影响 |
 | 已显式 bind 本地 IP 的应用（如 TIM/游戏） | `strict` 改写到目标网卡；`compat` 或 cutoff 期间建立的错源流程在 `ALE_AUTH_CONNECT` 被阻断，不回落默认网卡 |
 | 目标网卡恢复后，cutoff 期间启动且未重启的应用 | 新 flow 本地地址仍非目标，被 `ALE_AUTH_CONNECT` 阻断；重启应用后重新绑定目标网卡 |

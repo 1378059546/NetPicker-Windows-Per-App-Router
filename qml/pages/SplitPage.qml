@@ -1,0 +1,482 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import "../Theme.js" as Theme
+import "../components"
+
+Item {
+    id: page
+
+    property var st: backend.state
+    readonly property var counts: st.counts || ({ split: 0, blocked: 0, effective: 0, strict: 0, compat: 0, max: 32 })
+    readonly property var sel: {
+        var list = backend.adapters || []
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].ip === st.selectedIp) return list[i]
+        }
+        return null
+    }
+
+    function fmtRate(bps) {
+        bps = Math.max(0, Number(bps) || 0)
+        if (bps < 1024) return bps.toFixed(0) + " B/s"
+        if (bps < 1048576) return (bps / 1024).toFixed(1) + " KB/s"
+        return (bps / 1048576).toFixed(2) + " MB/s"
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.leftMargin: 24
+        anchors.rightMargin: 24
+        anchors.topMargin: 16
+        anchors.bottomMargin: 20
+        spacing: 14
+
+        // ---- stat tiles ----
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 14
+
+            StatTile {
+                Layout.fillWidth: true
+                label: "分流应用"
+                value: String(page.counts.split)
+                hint: "严格 " + page.counts.strict + " · 兼容 " + page.counts.compat
+                glyph: "\uE774"
+                tone: Theme.accent
+            }
+            StatTile {
+                Layout.fillWidth: true
+                label: "断网应用"
+                value: String(page.counts.blocked)
+                hint: "新连接与已有连接全部阻断"
+                glyph: "\uE72E"
+                tone: Theme.red
+            }
+            StatTile {
+                Layout.fillWidth: true
+                label: "生效规则"
+                value: page.counts.effective + " / " + page.counts.max
+                hint: "内核驱动同时生效上限"
+                glyph: "\uE945"
+                tone: Theme.amber
+            }
+            StatTile {
+                Layout.fillWidth: true
+                label: "引擎状态"
+                value: st.active ? "运行中" : (page.counts.effective > 0 ? "已暂停" : "待命")
+                hint: st.active ? "规则已下发到 WFP 驱动" : "添加应用后自动生效"
+                glyph: st.active ? "\uE73E" : "\uE769"
+                tone: st.active ? Theme.green : Theme.muted
+            }
+        }
+
+        // ---- main ----
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 14
+
+            // rules list + external drop zone
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.preferredWidth: 620
+
+                NpCard {
+                    id: rulesCard
+                    anchors.fill: parent
+                    title: "已绑定应用"
+                    subtitle: "把 .exe 或 .lnk 文件拖到此区域，即可绑定到当前目标网卡"
+                    icon: "\uE8AB"
+                    iconColor: Theme.accent
+
+                    ListView {
+                        id: rulesList
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        spacing: 8
+                        visible: count > 0
+                        model: backend.splitRules
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                        delegate: Rectangle {
+                            id: rowItem
+                            width: ListView.view.width
+                            height: 62
+                            radius: 10
+                            color: rowHover.hovered ? Theme.rowHover : Theme.row
+                            border.width: 1
+                            border.color: rowHover.hovered ? Theme.borderHi : Theme.border
+
+                            readonly property var rate: {
+                                var m = backend.appRates || ({})
+                                return m[modelData.app] || ({ up: 0, down: 0 })
+                            }
+
+                            HoverHandler { id: rowHover }
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 10
+                                spacing: 10
+
+                                AppIcon { path: modelData.app; size: 36 }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 158
+                                    Layout.minimumWidth: 126
+                                    Layout.maximumWidth: 185
+                                    spacing: 3
+                                    RowLayout {
+                                        spacing: 6
+                                        Text {
+                                            text: modelData.name
+                                            color: Theme.text
+                                            font.family: Theme.font
+                                            font.pixelSize: 13
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                            Layout.maximumWidth: 118
+                                        }
+                                        Chip {
+                                            text: modelData.modeLabel
+                                            tone: modelData.mode === "strict" ? Theme.green : Theme.amber
+                                        }
+                                        Chip {
+                                            visible: modelData.blocked
+                                            text: "断网优先"
+                                            tone: Theme.red
+                                        }
+                                    }
+                                    Text {
+                                        text: modelData.app
+                                        color: Theme.muted
+                                        font.family: Theme.font
+                                        font.pixelSize: 11
+                                        elide: Text.ElideMiddle
+                                        Layout.fillWidth: true
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.preferredWidth: 100
+                                    spacing: 2
+                                    Text {
+                                        text: modelData.target.length ? modelData.target : "全部流量"
+                                        color: Theme.text
+                                        font.family: Theme.font
+                                        font.pixelSize: 12
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                    Text {
+                                        text: modelData.proto === "both" ? "TCP + UDP" : String(modelData.proto).toUpperCase()
+                                        color: Theme.dim
+                                        font.family: Theme.font
+                                        font.pixelSize: 11
+                                    }
+                                }
+
+                                Chip {
+                                    text: modelData.status
+                                    tone: modelData.level === "ok" ? Theme.green
+                                          : modelData.level === "warn" ? Theme.amber
+                                          : modelData.level === "danger" ? Theme.red : Theme.muted
+                                }
+
+                                ColumnLayout {
+                                    Layout.preferredWidth: 92
+                                    spacing: 1
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "↑ " + page.fmtRate(rowItem.rate.up)
+                                        color: Theme.accentHi
+                                        font.family: Theme.font
+                                        font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "↓ " + page.fmtRate(rowItem.rate.down)
+                                        color: Theme.green
+                                        font.family: Theme.font
+                                        font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                RowLayout {
+                                    spacing: 2
+                                    NpButton {
+                                        variant: "ghost"
+                                        glyph: "\uE8AB"
+                                        text: "模式"
+                                        implicitHeight: 30
+                                        fontSize: 12
+                                        onClicked: backend.toggleMode(modelData.app)
+                                    }
+                                    NpButton {
+                                        variant: "ghost"
+                                        glyph: "\uE74D"
+                                        implicitHeight: 30
+                                        implicitWidth: 32
+                                        onClicked: backend.removeApp(modelData.app)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    EmptyState {
+                        visible: rulesList.count === 0
+                        Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
+                        Layout.fillWidth: true
+                        glyph: "\uE8AB"
+                        title: "还没有绑定任何应用"
+                        hint: "先在右侧选择目标网卡，然后把应用拖到这里或点击右上角「添加应用」。所有流量都会强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
+                    }
+                }
+
+                DropArea {
+                    anchors.fill: parent
+                    onEntered: function(drag) {
+                        if (drag.hasUrls) drag.accept(Qt.CopyAction)
+                    }
+                    onDropped: function(drop) {
+                        if (!drop.hasUrls) return
+                        var paths = []
+                        for (var i = 0; i < drop.urls.length; i++) paths.push(String(drop.urls[i]))
+                        if (paths.length) backend.addApps(paths)
+                    }
+                }
+            }
+
+            // right column
+            ColumnLayout {
+                Layout.preferredWidth: 350
+                Layout.fillHeight: true
+                spacing: 14
+
+                NpCard {
+                    Layout.fillWidth: true
+                    title: "目标网卡"
+                    subtitle: "绑定后的应用将强制从此网卡收发流量"
+                    icon: "\uE774"
+                    iconColor: Theme.cyan
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        NpSelect {
+                            Layout.fillWidth: true
+                            options: (backend.adapters || []).map(function(a) {
+                                return { text: a.name + "  ·  " + a.ip, value: a.ip }
+                            })
+                            currentValue: page.st.selectedIp
+                            onActivated: function(v) { backend.selectNic(v) }
+                        }
+                        NpButton {
+                            variant: "ghost"
+                            glyph: "\uE72C"
+                            implicitWidth: 36
+                            implicitHeight: 36
+                            onClicked: backend.refreshNics()
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 34
+                        radius: 9
+                        color: Theme.row
+                        border.width: 1
+                        border.color: Theme.border
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 8
+                            Rectangle {
+                                width: 8
+                                height: 8
+                                radius: 4
+                                color: page.sel && page.sel.up ? Theme.green : Theme.muted
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: page.sel ? (page.sel.kindLabel + " · " + page.sel.status) : "未检测到可用网卡"
+                                color: Theme.dim
+                                font.family: Theme.font
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                Layout.maximumWidth: 175
+                                text: page.sel ? (page.sel.ip + (page.sel.ipv6 ? " · " + page.sel.ipv6 : "")) : ""
+                                color: Theme.muted
+                                font.family: Theme.font
+                                font.pixelSize: 11
+                                horizontalAlignment: Text.AlignRight
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 2
+                        spacing: 18
+
+                        ColumnLayout {
+                            spacing: 0
+                            RowLayout {
+                                spacing: 5
+                                Text {
+                                    text: "\uE898"
+                                    font.family: Theme.iconFont
+                                    font.pixelSize: 11
+                                    color: Theme.accent
+                                }
+                                Text {
+                                    text: "上行"
+                                    color: Theme.dim
+                                    font.family: Theme.font
+                                    font.pixelSize: 11
+                                }
+                            }
+                            Text {
+                                text: page.fmtRate(backend.traffic.nic.up)
+                                color: Theme.text
+                                font.family: Theme.font
+                                font.pixelSize: 17
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                        ColumnLayout {
+                            spacing: 0
+                            RowLayout {
+                                spacing: 5
+                                Text {
+                                    text: "\uE896"
+                                    font.family: Theme.iconFont
+                                    font.pixelSize: 11
+                                    color: Theme.green
+                                }
+                                Text {
+                                    text: "下行"
+                                    color: Theme.dim
+                                    font.family: Theme.font
+                                    font.pixelSize: 11
+                                }
+                            }
+                            Text {
+                                text: page.fmtRate(backend.traffic.nic.down)
+                                color: Theme.text
+                                font.family: Theme.font
+                                font.pixelSize: 17
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                        Text {
+                            text: "实时 · 近 60 秒"
+                            color: Theme.muted
+                            font.family: Theme.font
+                            font.pixelSize: 11
+                            Layout.alignment: Qt.AlignBottom
+                        }
+                    }
+
+                    SparkChart {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 88
+                        upData: backend.traffic.nic.upHist
+                        downData: backend.traffic.nic.downHist
+                        upColor: Theme.accent
+                        downColor: Theme.green
+                    }
+                }
+
+                NpCard {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    title: "实时连接"
+                    subtitle: "已绑定应用的活跃套接字"
+                    icon: "\uE968"
+                    iconColor: Theme.purple
+
+                    ListView {
+                        id: connList
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        spacing: 4
+                        model: backend.connections
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                        delegate: Item {
+                            width: ListView.view.width
+                            height: 34
+                            RowLayout {
+                                anchors.fill: parent
+                                spacing: 8
+                                Rectangle {
+                                    width: 44
+                                    height: 18
+                                    radius: 5
+                                    color: modelData.proto === "UDP" ? Theme.rgba(Theme.purple, 0.16) : Theme.rgba(Theme.accent, 0.16)
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: modelData.proto
+                                        color: modelData.proto === "UDP" ? Theme.purple : Theme.accentHi
+                                        font.family: Theme.font
+                                        font.pixelSize: 9
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+                                Text {
+                                    Layout.preferredWidth: 82
+                                    text: modelData.name
+                                    color: Theme.text
+                                    font.family: Theme.font
+                                    font.pixelSize: 12
+                                    elide: Text.ElideRight
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: modelData.remote.length ? modelData.remote : modelData.local
+                                    color: Theme.dim
+                                    font.family: Theme.font
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
+                                }
+                                Text {
+                                    text: modelData.state
+                                    color: modelData.state === "Established" ? Theme.green : Theme.muted
+                                    font.family: Theme.font
+                                    font.pixelSize: 11
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: connList.count === 0
+                            anchors.centerIn: parent
+                            text: "暂无活跃连接"
+                            color: Theme.muted
+                            font.family: Theme.font
+                            font.pixelSize: 12
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

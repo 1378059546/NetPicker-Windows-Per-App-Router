@@ -282,6 +282,225 @@ static BOOLEAN NpMatchAnyRuleV6(
 
 /* Explicit binds are only rewritten in STRICT mode, and never for addresses where
  * changing the source address would be meaningless or dangerous. */
+/* ---------- Flow tracking for immediate "cut network" ----------
+ *
+ * ALE_AUTH_CONNECT only decides about new flows. To also stop flows that are
+ * already established when the user blocks an app, remember permitted flows
+ * in a compact direct-mapped table (flow handle + hashes of the app path).
+ * Pushing a rule with a zero target for a family (what the GUI's "block app"
+ * does) then calls FwpsFlowAbort0 for every matching tracked flow. */
+#define NP_FLOW_HASH_SEED   1469598103934665603ULL
+#define NP_FLOW_HASH_PRIME  1099511628211ULL
+
+static UINT64 NpHashFlowChars(_In_reads_(Count) const WCHAR* Buf, _In_ ULONG Count)
+{
+    UINT64 h = NP_FLOW_HASH_SEED;
+    ULONG i;
+    for (i = 0; i < Count; i++) {
+        WCHAR c = Buf[i];
+        if (c >= L'A' && c <= L'Z') c = (WCHAR)(c + (L'a' - L'A'));
+        h ^= (UINT64)(USHORT)c;
+        h *= NP_FLOW_HASH_PRIME;
+    }
+    return h;
+}
+
+static BOOLEAN NpFlowAppHashes(
+    _In_ const FWP_VALUE0* AppIdValue,
+    _In_ UINT32 MaxChars,
+    _Out_ UINT64* PathHash,
+    _Out_ UINT64* BaseHash,
+    _Out_ UINT8* AppIsNtPath)
+{
+    UNICODE_STRING appPath;
+    ULONG chars, baseStart = 0, i;
+
+    if (!NpGetAppPathFromValue(AppIdValue, &appPath)) return FALSE;
+    chars = (ULONG)(appPath.Length / sizeof(WCHAR));
+    if (chars == 0) return FALSE;
+    if (MaxChars != 0 && chars > MaxChars) chars = MaxChars;
+    for (i = 0; i < chars; i++) {
+        if (appPath.Buffer[i] == L'\\') baseStart = i + 1;
+    }
+    *PathHash = NpHashFlowChars(appPath.Buffer, chars);
+    *BaseHash = NpHashFlowChars(appPath.Buffer + baseStart, chars - baseStart);
+    *AppIsNtPath = (appPath.Buffer[0] == L'\\' &&
+                    (chars < 2 || appPath.Buffer[1] != L'\\')) ? 1 : 0;
+    return TRUE;
+}
+
+static VOID NpTrackFlow(
+    _In_ PNP_DEVICE_CONTEXT Ctx,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* Meta,
+    _In_ const FWP_VALUE0* AppIdValue,
+    _In_ UINT8 Family,
+    _In_ UINT8 Proto,
+    _In_ UINT16 LayerId,
+    _In_ UINT32 CalloutId)
+{
+    NP_TRACKED_FLOW* e;
+    UINT64 flowId, pathHash, baseHash, token, mix;
+    UINT8 isNtPath = 0;
+    ULONG idx;
+    NTSTATUS status;
+
+    if (!Meta || !FWPS_IS_METADATA_FIELD_PRESENT(Meta, FWPS_METADATA_FIELD_FLOW_HANDLE)) return;
+    flowId = Meta->flowHandle;
+    if (flowId == 0) return;
+    if (!NpFlowAppHashes(AppIdValue, NETPICKER_MAX_PATH_CHARS, &pathHash, &baseHash, &isNtPath)) return;
+
+    mix = flowId ^ (flowId >> 17) ^ (flowId >> 33);
+    idx = (ULONG)(mix & (NETPICKER_MAX_TRACKED_FLOWS - 1));
+
+    WdfSpinLockAcquire(Ctx->RuleLock);
+    e = &Ctx->Flows[idx];
+    if (e->used && e->flowId == flowId) {
+        e->pathHash = pathHash;
+        e->baseHash = baseHash;
+        e->family = Family;
+        e->proto = Proto;
+        e->appIsNtPath = isNtPath;
+        WdfSpinLockRelease(Ctx->RuleLock);
+        return;
+    }
+    e->used = 0;
+    e->flowId = flowId;
+    e->pathHash = pathHash;
+    e->baseHash = baseHash;
+    e->family = Family;
+    e->proto = Proto;
+    e->appIsNtPath = isNtPath;
+    e->generation++;
+    if (e->generation == 0) e->generation = 1;
+    token = ((UINT64)e->generation << 32) | (UINT64)idx;
+    e->used = 1;
+    WdfSpinLockRelease(Ctx->RuleLock);
+
+    status = FwpsFlowAssociateContext0(flowId, LayerId, CalloutId, token);
+    if (!NT_SUCCESS(status)) {
+        WdfSpinLockAcquire(Ctx->RuleLock);
+        if (e->used && e->flowId == flowId && e->generation == (UINT32)(token >> 32)) {
+            e->used = 0;
+        }
+        WdfSpinLockRelease(Ctx->RuleLock);
+    }
+}
+
+typedef struct _NP_BLOCK_MATCH {
+    UINT64 pathHash;
+    UINT64 baseHash;
+    UINT8  hasSlash;
+    UINT8  wildcard;
+    UINT8  protoMask;
+    UINT8  famMask; /* bit0 = IPv4 blocked, bit1 = IPv6 blocked */
+} NP_BLOCK_MATCH;
+
+static BOOLEAN NpBlockRuleHashes(
+    _In_ const WCHAR* Path,
+    _In_ ULONG MaxChars,
+    _Out_ UINT64* PathHash,
+    _Out_ UINT64* BaseHash,
+    _Out_ UINT8* HasSlash,
+    _Out_ UINT8* Wildcard)
+{
+    ULONG chars = 0, baseStart = 0, i;
+
+    while (chars < MaxChars && Path[chars] != 0) chars++;
+    if (chars == 0) return FALSE;
+    if (chars == 1 && Path[0] == L'*') {
+        *PathHash = 0;
+        *BaseHash = 0;
+        *HasSlash = 0;
+        *Wildcard = 1;
+        return TRUE;
+    }
+    *Wildcard = 0;
+    *HasSlash = 0;
+    for (i = 0; i < chars; i++) {
+        if (Path[i] == L'\\') {
+            *HasSlash = 1;
+            baseStart = i + 1;
+        }
+    }
+    *PathHash = NpHashFlowChars(Path, chars);
+    *BaseHash = NpHashFlowChars(Path + baseStart, chars - baseStart);
+    return TRUE;
+}
+
+/* Abort every tracked flow whose app is blocked (zero target / cutoff) for
+ * its address family by the current rule table. Called after SET_RULES has
+ * installed the new table, outside RuleLock (flowDeleteFn takes the lock). */
+VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx)
+{
+    NP_BLOCK_MATCH matches[NETPICKER_MAX_RULES];
+    ULONG matchCount = 0, i, j;
+
+    if (!Ctx) return;
+
+    WdfSpinLockAcquire(Ctx->RuleLock);
+    for (i = 0; i < Ctx->RuleCount && matchCount < NETPICKER_MAX_RULES; i++) {
+        NP_RULE_ENTRY* r = &Ctx->Rules[i];
+        NP_BLOCK_MATCH* b;
+        UINT8 famMask = 0;
+
+        if (!r->enabled) continue;
+        if (r->v4Addr == 0 || (r->cutoff & NETPICKER_CUTOFF_V4)) famMask |= 0x1;
+        if (NpIsZeroV6(r->v6Addr) || (r->cutoff & NETPICKER_CUTOFF_V6)) famMask |= 0x2;
+        if (famMask == 0) continue;
+        b = &matches[matchCount];
+        RtlZeroMemory(b, sizeof(*b));
+        if (!NpBlockRuleHashes(r->appPath, NETPICKER_MAX_PATH_CHARS, &b->pathHash, &b->baseHash,
+                               &b->hasSlash, &b->wildcard)) {
+            continue;
+        }
+        b->protoMask = (UINT8)(r->protocols ? (r->protocols & 0x3) : 0x3);
+        b->famMask = famMask;
+        matchCount++;
+    }
+
+    for (;;) {
+        UINT64 ids[128];
+        ULONG idCount = 0;
+
+        for (i = 0; i < NETPICKER_MAX_TRACKED_FLOWS && idCount < 128; i++) {
+            NP_TRACKED_FLOW* e = &Ctx->Flows[i];
+            if (!e->used) continue;
+            for (j = 0; j < matchCount; j++) {
+                NP_BLOCK_MATCH* b = &matches[j];
+                BOOLEAN match;
+
+                if (!(b->famMask & (e->family == 4 ? 0x1 : 0x2))) continue;
+                if (e->proto == IPPROTO_TCP) {
+                    if (!(b->protoMask & 0x1)) continue;
+                } else if (e->proto == IPPROTO_UDP) {
+                    if (!(b->protoMask & 0x2)) continue;
+                } else {
+                    continue;
+                }
+                if (b->wildcard) {
+                    match = TRUE;
+                } else if (b->hasSlash) {
+                    match = (e->pathHash == b->pathHash) ||
+                            (e->appIsNtPath && e->baseHash == b->baseHash);
+                } else {
+                    match = (e->baseHash == b->baseHash);
+                }
+                if (match) {
+                    ids[idCount++] = e->flowId;
+                    e->used = 0;
+                    break;
+                }
+            }
+        }
+        WdfSpinLockRelease(Ctx->RuleLock);
+        for (i = 0; i < idCount; i++) {
+            (VOID)FwpsFlowAbort0(ids[i]);
+        }
+        if (idCount == 0) break;
+        WdfSpinLockAcquire(Ctx->RuleLock);
+    }
+}
+
 static BOOLEAN NpIsRewritableExplicitV4(_In_ UINT32 AddrNbo)
 {
     ULONG a = RtlUlongByteSwap(AddrNbo); /* host byte order */
@@ -831,15 +1050,18 @@ static VOID NTAPI NpClassifyAuthConnectV4(
         return;
     }
     proto = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_PROTOCOL].value.uint8;
-    if (!NpMatchAnyRuleV4(ctx,
-            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_ALE_APP_ID].value,
-            proto, &match)) {
-        return;
-    }
     localAddr = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_LOCAL_ADDRESS].value.uint32;
     remoteAddr = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_ADDRESS].value.uint32;
     if (NpIsLoopbackV4(localAddr) || NpIsLoopbackV4(remoteAddr)) {
         return; /* local IPC is never blocked */
+    }
+    if (!NpMatchAnyRuleV4(ctx,
+            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_ALE_APP_ID].value,
+            proto, &match)) {
+        NpTrackFlow(ctx, InMetaValues,
+            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_ALE_APP_ID].value,
+            4, proto, FWPS_LAYER_ALE_AUTH_CONNECT_V4, ctx->CalloutIdAuthV4);
+        return;
     }
     if (ClassifyOut->actionType == FWP_ACTION_BLOCK) {
         return; /* already blocked */
@@ -854,7 +1076,11 @@ static VOID NTAPI NpClassifyAuthConnectV4(
      * must never fall back to the default NIC. */
     if (localAddr != match.v4Addr && localAddr != RtlUlongByteSwap(match.v4Addr)) {
         NpBlockFlow(ctx, ClassifyOut);
+        return;
     }
+    NpTrackFlow(ctx, InMetaValues,
+        &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_ALE_APP_ID].value,
+        4, proto, FWPS_LAYER_ALE_AUTH_CONNECT_V4, ctx->CalloutIdAuthV4);
 }
 
 static VOID NTAPI NpClassifyAuthConnectV6(
@@ -880,14 +1106,17 @@ static VOID NTAPI NpClassifyAuthConnectV6(
         return;
     }
     proto = InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_PROTOCOL].value.uint8;
-    if (!NpMatchAnyRuleV6(ctx,
-            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_ALE_APP_ID].value,
-            proto, &match)) {
-        return;
-    }
     if (NpIsLoopbackV6Bytes(InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16) ||
         NpIsLoopbackV6Bytes(InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16)) {
         return; /* local IPC is never blocked */
+    }
+    if (!NpMatchAnyRuleV6(ctx,
+            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_ALE_APP_ID].value,
+            proto, &match)) {
+        NpTrackFlow(ctx, InMetaValues,
+            &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_ALE_APP_ID].value,
+            6, proto, FWPS_LAYER_ALE_AUTH_CONNECT_V6, ctx->CalloutIdAuthV6);
+        return;
     }
     if (ClassifyOut->actionType == FWP_ACTION_BLOCK) {
         return; /* already blocked */
@@ -900,7 +1129,11 @@ static VOID NTAPI NpClassifyAuthConnectV6(
             InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16,
             match.v6Addr, 16)) {
         NpBlockFlow(ctx, ClassifyOut);
+        return;
     }
+    NpTrackFlow(ctx, InMetaValues,
+        &InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_ALE_APP_ID].value,
+        6, proto, FWPS_LAYER_ALE_AUTH_CONNECT_V6, ctx->CalloutIdAuthV6);
 }
 
 /* Zero-window leak guard for flows that already exist when the target NIC
@@ -1078,9 +1311,24 @@ static NTSTATUS NTAPI NpNotify(
 
 static VOID NTAPI NpFlowDelete(_In_ UINT16 LayerId, _In_ UINT32 CalloutId, _In_ UINT64 FlowContext)
 {
+    PNP_DEVICE_CONTEXT ctx = g_Ctx;
+    UINT32 idx, gen;
+    NP_TRACKED_FLOW* e;
+
     UNREFERENCED_PARAMETER(LayerId);
     UNREFERENCED_PARAMETER(CalloutId);
-    UNREFERENCED_PARAMETER(FlowContext);
+    if (!ctx || FlowContext == 0) return;
+    idx = (UINT32)(FlowContext & 0xFFFFFFFFULL);
+    gen = (UINT32)(FlowContext >> 32);
+    if (idx >= NETPICKER_MAX_TRACKED_FLOWS || gen == 0) return;
+
+    WdfSpinLockAcquire(ctx->RuleLock);
+    e = &ctx->Flows[idx];
+    if (e->used && e->generation == gen) {
+        e->used = 0;
+        e->flowId = 0;
+    }
+    WdfSpinLockRelease(ctx->RuleLock);
 }
 
 static NTSTATUS NpRegisterCallout(

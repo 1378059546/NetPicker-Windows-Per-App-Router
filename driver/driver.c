@@ -390,6 +390,7 @@ VOID NpEvtIoDeviceControl(
             }
         }
         WdfSpinLockRelease(ctx->RuleLock);
+        NpAbortBlockedFlows(ctx);
 
         InterlockedExchange(&ctx->RulesLoaded, ctx->RuleCount > 0 ? 1 : 0);
         status = STATUS_SUCCESS;

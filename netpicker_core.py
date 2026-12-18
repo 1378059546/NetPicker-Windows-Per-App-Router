@@ -1,0 +1,944 @@
+# -*- coding: utf-8 -*-
+"""NetPicker shared backend helpers.
+
+This module is UI-toolkit independent.  The Qt Quick front-end
+(``netpicker_main.py`` + ``netpicker_qt.py`` + ``qml/``) imports it; the
+legacy Tkinter GUI has been retired (kept in git history only).
+"""
+from __future__ import annotations
+
+import ast
+import ctypes
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+try:
+    import psutil
+except Exception:  # pragma: no cover - diagnostics path
+    psutil = None
+
+HERE = os.path.dirname(os.path.abspath(getattr(sys, "_MEIPASS", os.path.abspath(__file__))))
+SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (SRC_DIR, HERE, os.path.join(SRC_DIR, "tools", "rulectl")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from adapters import enumerate_adapters  # type: ignore
+import adapters as adapters_mod  # type: ignore
+import rulectl  # type: ignore
+
+try:
+    from monitor import estats as estats_mod  # type: ignore
+except Exception:
+    estats_mod = None
+
+try:
+    import launcher
+except Exception:
+    launcher = None
+
+APP_TITLE = "NetPicker"
+CREATE_NO_WINDOW = 0x08000000
+DRIVER_SVC = "NetPickerWfpPoc0"
+AGENT_SVC = "NetPickerWfpAgent"
+AUTOSTART_TASK = "NetPickerAutostart"
+SETTINGS_PATH = os.path.join(rulectl.STATE_DIR, "settings.json")
+BLOCKED_PATH = os.path.join(rulectl.STATE_DIR, "blocked_apps.json")
+WATCHDOG_INTERVAL = 0.18
+MAX_RULES = int(getattr(rulectl, "MAX_RULES", 64))
+
+
+# ---------------------------------------------------------------------------
+# process / path helpers
+# ---------------------------------------------------------------------------
+
+def is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin() -> None:
+    params = " ".join(f'"{a}"' for a in sys.argv[1:])
+    if getattr(sys, "frozen", False):
+        ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, os.getcwd(), 1)
+    else:
+        script = os.path.abspath(sys.argv[0])
+        ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, f'"{script}" {params}', os.getcwd(), 1)
+
+
+def base_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_file(*candidates: str) -> str | None:
+    for root in (base_dir(), SRC_DIR, HERE, os.getcwd()):
+        for c in candidates:
+            p = os.path.join(root, c)
+            if os.path.exists(p):
+                return os.path.normpath(p)
+    return None
+
+
+def wfp_setup_path() -> str:
+    p = find_file(os.path.join("tools", "rulectl", "wfp_setup.exe"), "wfp_setup.exe")
+    if not p:
+        raise FileNotFoundError("找不到 wfp_setup.exe")
+    return p
+
+
+def driver_sys_path() -> str:
+    p = find_file(os.path.join("build", "poc0", "NetPickerWfp.sys"), "NetPickerWfp.sys")
+    if not p:
+        raise FileNotFoundError("找不到 NetPickerWfp.sys")
+    return p
+
+
+def icon_path() -> str | None:
+    return find_file(os.path.join("assets", "FBI.ico"), "FBI.ico")
+
+
+def run_cmd(args: list[str], timeout: int = 90) -> tuple[int, str]:
+    proc = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout, creationflags=CREATE_NO_WINDOW)
+    out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    return proc.returncode, out.strip()
+
+
+def sc(*args: str) -> tuple[int, str]:
+    return run_cmd(["sc.exe", *args])
+
+
+def load_settings() -> dict:
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    with rulectl.state_lock():
+        os.makedirs(rulectl.STATE_DIR, exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+
+
+def _autostart_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(pyw):
+        exe = pyw
+    script = os.path.abspath(sys.argv[0])
+    return f'"{exe}" "{script}" --minimized'
+
+
+def set_autostart(enabled: bool) -> tuple[int, str]:
+    if enabled:
+        return run_cmd([
+            "schtasks.exe", "/Create", "/TN", AUTOSTART_TASK,
+            "/TR", _autostart_command(), "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
+        ], timeout=45)
+    code, out = run_cmd(["schtasks.exe", "/Delete", "/TN", AUTOSTART_TASK, "/F"], timeout=45)
+    if code != 0:
+        low = (out or "").lower()
+        if "cannot find" in low or "找不到" in out or "不存在" in out:
+            return 0, out
+    return code, out
+
+
+def autostart_exists() -> bool:
+    try:
+        code, _ = run_cmd(["schtasks.exe", "/Query", "/TN", AUTOSTART_TASK], timeout=20)
+        return code == 0
+    except Exception:
+        return False
+
+
+def service_state(name: str) -> str:
+    code, out = sc("query", name)
+    if code != 0:
+        return "not installed"
+    u = out.upper()
+    if "RUNNING" in u:
+        return "Running"
+    if "STOPPED" in u:
+        return "Stopped"
+    if "PENDING" in u:
+        return "Pending"
+    return "Unknown"
+
+
+def fmt_rate(bps: float) -> str:
+    bps = float(max(0.0, bps))
+    if bps < 1024:
+        return f"{bps:.0f} B/s"
+    if bps < 1024 * 1024:
+        return f"{bps / 1024:.1f} KB/s"
+    return f"{bps / 1024 / 1024:.2f} MB/s"
+
+
+def fmt_bytes(n: float) -> str:
+    n = float(max(0, n))
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+# ---------------------------------------------------------------------------
+# split-routing rules (unchanged on-disk format)
+# ---------------------------------------------------------------------------
+
+def _repair_app_value(app: str) -> str:
+    """Normalize saved/entered app paths and repair legacy values."""
+    s = str(app or "").strip().strip('"')
+    if not s:
+        return s
+    if s.startswith("(") and s.endswith(")"):
+        try:
+            val = ast.literal_eval(s)
+            if isinstance(val, (tuple, list)) and val and isinstance(val[0], str):
+                s = val[0].strip().strip('"')
+        except Exception:
+            pass
+    if s.lower().endswith(".lnk") and launcher is not None:
+        try:
+            res = launcher.resolve_shortcut(s)
+            if isinstance(res, (tuple, list)):
+                exe = str(res[0] or "").strip().strip('"') if res else ""
+            else:
+                exe = str(res or "").strip().strip('"')
+            if exe:
+                s = exe
+        except Exception:
+            pass
+    return s.replace("/", "\\")
+
+
+def normalize_app_path(p: str) -> str:
+    return _repair_app_value(p)
+
+
+def load_rules() -> list[dict]:
+    with rulectl.state_lock():
+        try:
+            rules = rulectl._load_state()
+        except Exception:
+            return []
+        changed = False
+        for r in rules:
+            fixed = _repair_app_value(r.get("app", ""))
+            if fixed and fixed != r.get("app", ""):
+                r["app"] = fixed
+                changed = True
+        if changed:
+            try:
+                rulectl._save_state(rules)
+            except Exception:
+                pass
+        return rules
+
+
+def save_rules(rules: list[dict]) -> None:
+    rulectl._save_state(rules)
+
+
+def push_rules(rules: list[dict]) -> None:
+    if len(rules) > MAX_RULES:
+        raise ValueError(f"规则数量 {len(rules)} 超过驱动上限 {MAX_RULES}，请移除部分应用")
+    rulectl._push_rules(rules)
+
+
+def clear_driver_rules() -> None:
+    """Clear kernel rules and the registry replay blob (keeps JSON files)."""
+    try:
+        h = rulectl.open_device()
+        try:
+            returned = ctypes.c_ulong(0)
+            rulectl.DeviceIoControl(h, rulectl.IOCTL_NETPICKER_CLEAR_RULES, None, 0, None, 0,
+                                    ctypes.byref(returned), None)
+        finally:
+            rulectl.CloseHandle(h)
+    except Exception:
+        pass
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\NetPicker", 0, winreg.KEY_SET_VALUE)
+        try:
+            winreg.DeleteValue(key, "RuleSetV1")
+        finally:
+            winreg.CloseKey(key)
+    except OSError:
+        pass
+
+
+def current_addresses() -> dict:
+    out: dict = {}
+    if psutil is None:
+        return out
+    try:
+        stats = psutil.net_if_stats()
+        for name, addrs in psutil.net_if_addrs().items():
+            st = stats.get(name)
+            up = bool(st and st.isup)
+            for a in addrs:
+                if a.family not in (socket.AF_INET, socket.AF_INET6):
+                    continue
+                addr = a.address.split("%", 1)[0]
+                if not addr or addr.startswith("127.") or addr in ("::1", "::"):
+                    continue
+                out[addr] = up
+    except Exception:
+        pass
+    return out
+
+
+def rule_family_targets(rule: dict) -> tuple[str, str]:
+    v4 = str(rule.get("ipv4") or "").strip().split("%", 1)[0]
+    v6 = str(rule.get("ipv6") or "").strip().split("%", 1)[0]
+    tgt = str(rule.get("target") or "").strip().split("%", 1)[0]
+    if not v4 and tgt and ":" not in tgt:
+        v4 = tgt
+    if not v6 and tgt and ":" in tgt:
+        v6 = tgt
+    return v4, v6
+
+
+def rule_targets(rule: dict) -> list[str]:
+    out = []
+    for v in rule_family_targets(rule):
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def _resolve_rule_iface(rule: dict, snap: dict):
+    by_luid = snap.get("by_luid", {})
+    try:
+        luid = int(rule.get("ifLuid") or 0)
+    except (TypeError, ValueError):
+        luid = 0
+    if luid and luid in by_luid:
+        return by_luid[luid]
+    name = str(rule.get("ifaceName") or rule.get("iface") or "").strip()
+    if name:
+        low = name.lower()
+        for info in snap.get("by_name", {}).values():
+            if str(info.get("name", "")).lower() == low:
+                return info
+    v4, v6 = rule_family_targets(rule)
+    for addr in (v4, v6):
+        if not addr:
+            continue
+        ent = snap.get("addr", {}).get(addr)
+        if ent:
+            info = by_luid.get(ent.get("luid"))
+            if info:
+                return info
+            info = snap.get("by_name", {}).get(ent.get("name"))
+            if info:
+                return info
+    return None
+
+
+def apply_cutoff(rules: list[dict], snap: dict | None = None) -> bool:
+    """Refresh per-family availability and fail-closed cutoff flags."""
+    if snap is None:
+        snap = adapters_mod.snapshot_interfaces()
+    if not snap:
+        return False
+    by_addr = snap.get("addr", {})
+    changed = False
+    for r in rules:
+        v4, v6 = rule_family_targets(r)
+        info = _resolve_rule_iface(r, snap)
+        if info and info.get("luid"):
+            try:
+                old_luid = int(r.get("ifLuid") or 0)
+            except (TypeError, ValueError):
+                old_luid = 0
+            if old_luid != info["luid"]:
+                r["ifLuid"] = info["luid"]
+                changed = True
+            if not r.get("ifaceName") and info.get("name"):
+                r["ifaceName"] = info["name"]
+                changed = True
+            up = bool(info.get("up"))
+            old_v4, old_v6 = v4, v6
+            cur_v4 = info.get("primary_v4") or ""
+            cur_v6 = info.get("primary_v6") or ""
+            if v4 and up and cur_v4 and cur_v4 != v4:
+                r["ipv4"] = cur_v4
+                if str(r.get("target") or "").strip().split("%", 1)[0] == old_v4:
+                    r["target"] = cur_v4
+                v4 = cur_v4
+                changed = True
+            if v6 and up and cur_v6 and cur_v6 != v6:
+                r["ipv6"] = cur_v6
+                if str(r.get("target") or "").strip().split("%", 1)[0] == old_v6:
+                    r["target"] = cur_v6
+                v6 = cur_v6
+                changed = True
+            avail4 = bool(v4) and up and v4 in (info.get("ipv4") or [])
+            avail6 = bool(v6) and up and v6 in (info.get("ipv6") or [])
+        else:
+            ent4 = by_addr.get(v4) if v4 else None
+            ent6 = by_addr.get(v6) if v6 else None
+            try:
+                rule_luid = int(r.get("ifLuid") or 0)
+            except (TypeError, ValueError):
+                rule_luid = 0
+            avail4 = bool(ent4 and ent4.get("up") and (not rule_luid or int(ent4.get("luid") or 0) == rule_luid))
+            avail6 = bool(ent6 and ent6.get("up") and (not rule_luid or int(ent6.get("luid") or 0) == rule_luid))
+        block4 = bool(v4) and not avail4
+        block6 = bool(v6) and not avail6
+        has_targets = bool(v4 or v6)
+        all_blocked = (not has_targets) or ((not v4 or block4) and (not v6 or block6))
+        updates = {
+            "cutoff_v4": 1 if block4 else 0,
+            "cutoff_v6": 1 if block6 else 0,
+            "cutoff": 1 if all_blocked else 0,
+        }
+        for k, val in updates.items():
+            if int(r.get(k) or 0) != val:
+                r[k] = val
+                changed = True
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# blocked-app list (separate from split-routing rules)
+# ---------------------------------------------------------------------------
+
+def _norm_key(path: str) -> str:
+    return os.path.normcase(str(path or "").replace("/", "\\")).strip()
+
+
+def load_blocked() -> list[dict]:
+    with rulectl.state_lock():
+        try:
+            with open(BLOCKED_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return []
+    raw = data.get("apps", []) if isinstance(data, dict) else data
+    out: list[dict] = []
+    seen: set[str] = set()
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if isinstance(item, str):
+            app, name = item, ""
+        elif isinstance(item, dict):
+            app = str(item.get("app") or "")
+            name = str(item.get("name") or "")
+        else:
+            continue
+        app = _repair_app_value(app)
+        key = _norm_key(app)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({"app": app, "name": name or Path(app).stem})
+    out.sort(key=lambda x: (x.get("name") or "").lower())
+    return out
+
+
+def save_blocked(entries: list[dict]) -> None:
+    with rulectl.state_lock():
+        os.makedirs(rulectl.STATE_DIR, exist_ok=True)
+        tmp = BLOCKED_PATH + ".tmp"
+        clean = []
+        seen = set()
+        for e in entries:
+            app = _repair_app_value(str(e.get("app") or ""))
+            key = _norm_key(app)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            clean.append({"app": app, "name": str(e.get("name") or Path(app).stem)})
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "apps": clean}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, BLOCKED_PATH)
+
+
+def make_block_rule(app: str) -> dict:
+    """A zero-target rule: blocks new flows in both families and, on push,
+    the driver aborts already-tracked flows for the same app."""
+    return {
+        "app": str(app), "target": "", "iface": None, "ipv4": None, "ipv6": None,
+        "proto": "both", "mode": "strict", "enabled": 1,
+        "cutoff": 0, "cutoff_v4": 0, "cutoff_v6": 0, "blocked": True,
+    }
+
+
+def merge_rules(split_rules: list[dict], blocked_entries: list[dict]) -> list[dict]:
+    blocked_keys = {_norm_key(e.get("app", "")) for e in blocked_entries if e.get("app")}
+    out = [dict(r) for r in split_rules if _norm_key(r.get("app", "")) not in blocked_keys]
+    seen = {_norm_key(r.get("app", "")) for r in out}
+    for e in blocked_entries:
+        app = str(e.get("app") or "")
+        key = _norm_key(app)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(make_block_rule(app))
+    return out
+
+
+def is_blocked_path(path: str, blocked_entries: list[dict] | None = None) -> bool:
+    if blocked_entries is None:
+        blocked_entries = load_blocked()
+    key = _norm_key(path)
+    return any(_norm_key(e.get("app", "")) == key for e in blocked_entries)
+
+
+# ---------------------------------------------------------------------------
+# live connections / app inventory
+# ---------------------------------------------------------------------------
+
+_TCP_STATE = {
+    "ESTABLISHED": "Established", "LISTEN": "Listen", "TIME_WAIT": "TimeWait",
+    "CLOSE_WAIT": "CloseWait", "SYN_SENT": "SynSent", "SYN_RECV": "SynRecv",
+    "FIN_WAIT1": "FinWait1", "FIN_WAIT2": "FinWait2", "LAST_ACK": "LastAck",
+    "CLOSING": "Closing", "CLOSED": "Closed", "NONE": "Bound", "DELETE_TCB": "Closed",
+}
+
+
+def get_connections_snapshot(names: list[str]) -> list[dict]:
+    if psutil is None or not names:
+        return []
+    name_set = set()
+    for n in names:
+        base = os.path.basename(str(n)).strip().lower()
+        if base.endswith(".exe"):
+            base = base[:-4]
+        if base:
+            name_set.add(base)
+    if not name_set:
+        return []
+
+    proc_map: dict = {}
+    try:
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            info = proc.info or {}
+            pname = str(info.get("name") or "").lower()
+            if pname.endswith(".exe"):
+                pname = pname[:-4]
+            if pname and pname in name_set:
+                proc_map[int(info.get("pid") or 0)] = (
+                    str(info.get("name") or ""),
+                    str(info.get("exe") or ""),
+                )
+    except Exception:
+        return []
+    if not proc_map:
+        return []
+
+    try:
+        conns = psutil.net_connections(kind="inet")
+    except Exception:
+        return []
+
+    rows = []
+    for c in conns:
+        pid = c.pid
+        if pid is None or pid not in proc_map:
+            continue
+        laddr, raddr = c.laddr, c.raddr
+        local_ip = getattr(laddr, "ip", "") if laddr else ""
+        local = f"{local_ip}:{laddr.port}" if laddr else ""
+        remote = f"{raddr.ip}:{raddr.port}" if raddr else ""
+        name, path = proc_map[pid]
+        proto = "UDP" if str(getattr(c, "type", "")).lower().endswith("udp") else "TCP"
+        rows.append({
+            "pid": pid, "name": name, "path": path,
+            "local": local, "local_ip": local_ip, "remote": remote,
+            "state": _TCP_STATE.get(str(c.status or "").upper(), str(c.status or "")),
+            "proto": proto,
+        })
+    order = {"Established": 0, "Listen": 1, "Bound": 2, "CloseWait": 3, "TimeWait": 4}
+    rows.sort(key=lambda r: (order.get(r["state"], 9), r["name"].lower(), r["local"]))
+    return rows
+
+
+_SKIP_EXE_NAMES = {
+    "svchost", "conhost", "dllhost", "runtimebroker", "backgroundtaskhost",
+    "searchhost", "textinputhost", "startmenuexperiencehost", "shellexperiencehost",
+    "ctfmon", "taskhostw", "sihost", "fontdrvhost", "dwm", "winlogon", "csrss",
+    "smss", "lsass", "services", "wininit", "registry", "memcompression",
+    "spoolsv", "wmiprvse", "securityhealthservice", "msmpeng", "nissrv",
+    "sgrmbroker", "dashost", "wudfhost", "unsecapp", "searchindexer",
+    "systemsettings", "lockapp", "useroobebroker", "smartscreen",
+}
+
+
+def _is_user_app(path: str) -> bool:
+    if not path:
+        return False
+    low = os.path.normcase(path)
+    if "\\windows\\" in low or "\\windowsapps\\" in low:
+        return False
+    name = os.path.basename(low)
+    stem = name[:-4] if name.endswith(".exe") else name
+    if stem in _SKIP_EXE_NAMES:
+        return False
+    if stem.startswith("netpicker"):
+        return False
+    if getattr(sys, "frozen", False) and low == os.path.normcase(sys.executable):
+        return False
+    return True
+
+
+def list_running_apps(blocked_entries: list[dict] | None = None) -> list[dict]:
+    if psutil is None:
+        return []
+    blocked_keys = {_norm_key(e.get("app", "")) for e in (blocked_entries or [])}
+    seen: dict[str, dict] = {}
+    try:
+        procs = psutil.process_iter(["pid", "name", "exe"])
+    except Exception:
+        return []
+    for proc in procs:
+        try:
+            info = proc.info or {}
+            exe = str(info.get("exe") or "")
+            if not exe or not os.path.isfile(exe) or not _is_user_app(exe):
+                continue
+            key = _norm_key(exe)
+            if key in blocked_keys:
+                continue
+            ent = seen.get(key)
+            if ent is None:
+                ent = {
+                    "path": exe,
+                    "name": Path(exe).stem,
+                    "pids": [],
+                    "running": True,
+                }
+                seen[key] = ent
+            ent["pids"].append(int(info.get("pid") or 0))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+    apps = list(seen.values())
+    for a in apps:
+        a["pidCount"] = len(a["pids"])
+        a.pop("pids", None)
+    apps.sort(key=lambda x: (str(x["name"]).lower(), str(x["path"]).lower()))
+    return apps
+
+
+def blocked_apps_with_status(blocked_entries: list[dict] | None = None) -> list[dict]:
+    entries = blocked_entries if blocked_entries is not None else load_blocked()
+    running: dict[str, list[int]] = {}
+    if psutil is not None:
+        try:
+            for proc in psutil.process_iter(["pid", "exe"]):
+                try:
+                    exe = str((proc.info or {}).get("exe") or "")
+                    if exe:
+                        running.setdefault(_norm_key(exe), []).append(int(proc.info.get("pid") or 0))
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    continue
+        except Exception:
+            running = {}
+    out = []
+    for e in entries:
+        app = str(e.get("app") or "")
+        pids = running.get(_norm_key(app), [])
+        out.append({
+            "path": app,
+            "name": str(e.get("name") or Path(app).stem),
+            "running": bool(pids),
+            "pidCount": len(pids),
+        })
+    out.sort(key=lambda x: (not x["running"], str(x["name"]).lower()))
+    return out
+
+
+def sample_app_bytes(rows: list[dict]) -> dict[int, tuple[int, int]]:
+    if estats_mod is None:
+        return {}
+    out = {}
+    by_pid = {}
+    for r in rows:
+        by_pid.setdefault(int(r["pid"]), []).append(r)
+    for pid, conns in by_pid.items():
+        sent = recv = 0
+        ok = False
+        for c in conns[:40]:
+            try:
+                lip, lport = c["local"].rsplit(":", 1)
+                rip, rport = c["remote"].rsplit(":", 1)
+                if ":" in lip or ":" in rip:
+                    continue
+                estats_mod.enable_data_collection((lip, int(lport)), (rip, int(rport)))
+                rc, b_out, b_in = estats_mod.read_data_bytes((lip, int(lport)), (rip, int(rport)))
+                if rc == 0 and b_out >= 0 and b_in >= 0:
+                    sent += int(b_out)
+                    recv += int(b_in)
+                    ok = True
+            except Exception:
+                continue
+        if ok:
+            out[pid] = (sent, recv)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# tray icon (ctypes Shell_NotifyIcon, no extra dependency)
+# ---------------------------------------------------------------------------
+
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_COMMAND = 0x0111
+WM_APP = 0x8000
+WM_TRAYICON = WM_APP + 1
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+WM_CONTEXTMENU = 0x007B
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
+ID_TRAY_SHOW, ID_TRAY_EXIT = 1001, 1002
+TPM_RIGHTBUTTON = 0x0002
+TPM_BOTTOMALIGN = 0x0020
+TPM_RETURNCMD = 0x0100
+LR_LOADFROMFILE = 0x0010
+LR_DEFAULTSIZE = 0x0040
+IMAGE_ICON = 1
+
+
+class _TrayGUID(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", _TrayGUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+_TRAY_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                   wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _TRAY_WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+if os.name == "nt":
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    _user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    _user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+    _user32.RegisterClassExW.restype = ctypes.c_ushort
+    _user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    _user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                        wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                        wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.CreateWindowExW.restype = wintypes.HWND
+    _user32.DestroyWindow.argtypes = [wintypes.HWND]
+    _user32.DestroyWindow.restype = wintypes.BOOL
+    _user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadIconW.restype = wintypes.HICON
+    _user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                                   ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    _user32.LoadImageW.restype = wintypes.HANDLE
+    _user32.CreatePopupMenu.argtypes = []
+    _user32.CreatePopupMenu.restype = wintypes.HMENU
+    _user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    _user32.AppendMenuW.restype = wintypes.BOOL
+    _user32.TrackPopupMenuEx.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int,
+                                         ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
+    _user32.TrackPopupMenuEx.restype = ctypes.c_int
+    _user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    _user32.GetMessageW.restype = ctypes.c_int
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    _shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+    _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+
+class TrayIcon:
+    def __init__(self, emit) -> None:
+        self._emit = emit
+        self._thread = None
+        self._hwnd = None
+        self._ready = threading.Event()
+        self._proc = _TRAY_WNDPROC(self._wndproc_impl)
+        self._class_name = f"NetPickerQtTray_{os.getpid()}"
+        self._icon = None
+        self._nid = None
+        self.ok = False
+
+    def start(self) -> None:
+        if os.name != "nt":
+            return
+        self._thread = threading.Thread(target=self._run, name="np-qt-tray", daemon=True)
+        self._thread.start()
+        self._ready.wait(2.0)
+
+    def stop(self) -> None:
+        try:
+            if self._hwnd:
+                _user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+            if self._thread:
+                self._thread.join(1.5)
+        except Exception:
+            pass
+
+    def _add_icon(self, hwnd) -> None:
+        path = icon_path()
+        if path:
+            self._icon = _user32.LoadImageW(None, path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        if not self._icon:
+            self._icon = _user32.LoadIconW(None, ctypes.c_void_p(32512))
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAYICON
+        nid.hIcon = self._icon
+        nid.szTip = "NetPicker · 应用分流与断网"
+        self._nid = nid
+        self.ok = bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+
+    def _remove_icon(self) -> None:
+        try:
+            if self._nid is not None:
+                _shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+        except Exception:
+            pass
+        self._nid = None
+        self.ok = False
+
+    def _run(self) -> None:
+        hinst = _kernel32.GetModuleHandleW(None)
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = hinst
+        wc.lpszClassName = self._class_name
+        _user32.RegisterClassExW(ctypes.byref(wc))
+        hwnd = _user32.CreateWindowExW(0, self._class_name, "NetPickerTray", 0,
+                                       0, 0, 0, 0, None, None, hinst, None)
+        if not hwnd:
+            self._ready.set()
+            return
+        self._hwnd = hwnd
+        self._add_icon(hwnd)
+        self._ready.set()
+        msg = wintypes.MSG()
+        while True:
+            r = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if r <= 0:
+                break
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+        self._remove_icon()
+        self._hwnd = None
+        try:
+            _user32.UnregisterClassW(self._class_name, hinst)
+        except Exception:
+            pass
+
+    def _show_menu(self, hwnd) -> None:
+        menu = _user32.CreatePopupMenu()
+        if not menu:
+            return
+        _user32.AppendMenuW(menu, 0, ID_TRAY_SHOW, "显示主界面")
+        _user32.AppendMenuW(menu, 0, ID_TRAY_EXIT, "退出并释放规则")
+        pt = wintypes.POINT()
+        _user32.GetCursorPos(ctypes.byref(pt))
+        _user32.SetForegroundWindow(hwnd)
+        cmd = _user32.TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                                       pt.x, pt.y, hwnd, None)
+        _user32.PostMessageW(hwnd, 0, 0, 0)
+        _user32.DestroyMenu(menu)
+        if cmd == ID_TRAY_SHOW:
+            self._emit("show")
+        elif cmd == ID_TRAY_EXIT:
+            self._emit("exit")
+
+    def _wndproc_impl(self, hwnd, msg, wparam, lparam):
+        if msg == WM_TRAYICON:
+            ev = int(lparam) & 0xFFFF
+            if ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                self._show_menu(hwnd)
+            elif ev in (WM_LBUTTONDBLCLK, WM_LBUTTONUP):
+                self._emit("show")
+            return 0
+        if msg == WM_COMMAND:
+            cmd = int(wparam) & 0xFFFF
+            if cmd == ID_TRAY_SHOW:
+                self._emit("show")
+            elif cmd == ID_TRAY_EXIT:
+                self._emit("exit")
+            return 0
+        if msg == WM_CLOSE:
+            self._remove_icon()
+            _user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_DESTROY:
+            _user32.PostQuitMessage(0)
+            return 0
+        return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)

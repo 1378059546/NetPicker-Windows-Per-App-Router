@@ -16,6 +16,24 @@
 
 #define NETPICKER_MAX_RULES 32
 #define NETPICKER_MAX_STALE_TARGETS 16
+/* Per-flow table used for "cut network now": every permitted outbound ALE
+ * flow is remembered by a compact hash of its app path so that when a block
+ * rule is pushed the kernel can abort flows that already existed. Direct
+ * mapped; collisions simply evict the oldest entry (new flows are always
+ * blocked at ALE_AUTH_CONNECT by the rule itself). */
+#define NETPICKER_MAX_TRACKED_FLOWS 4096
+
+typedef struct _NP_TRACKED_FLOW {
+    UINT32 used;
+    UINT32 generation;
+    UINT64 flowId;
+    UINT64 pathHash;
+    UINT64 baseHash;
+    UINT8  family;      /* 4 or 6 */
+    UINT8  proto;       /* IPPROTO_TCP / IPPROTO_UDP */
+    UINT8  appIsNtPath; /* app id starts with single backslash (\Device\...) */
+    UINT8  reserved;
+} NP_TRACKED_FLOW, *PNP_TRACKED_FLOW;
 
 /* Previously assigned target addresses remembered by the driver when a rule's
  * target IP changes (DHCP renew, NIC reconnect). Existing sockets keep the old
@@ -88,6 +106,7 @@ typedef struct _NP_DEVICE_CONTEXT {
     ULONG StaleV6Count;
     ULONG StaleV6Next;
     NP_STALE_V6 StaleV6[NETPICKER_MAX_STALE_TARGETS];
+    NP_TRACKED_FLOW Flows[NETPICKER_MAX_TRACKED_FLOWS];
 } NP_DEVICE_CONTEXT, *PNP_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NP_DEVICE_CONTEXT, NpGetDeviceContext);
@@ -101,3 +120,4 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP NpEvtDeviceCleanup;
 
 NTSTATUS NpWfpRegister(_In_ PNP_DEVICE_CONTEXT Ctx, _In_ PDEVICE_OBJECT DeviceObject);
 VOID NpWfpUnregister(_In_ PNP_DEVICE_CONTEXT Ctx);
+VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx);
