@@ -846,6 +846,14 @@ static VOID NTAPI NpClassifyAuthConnectV4(
     }
     if ((match.cutoff & NETPICKER_CUTOFF_V4) || match.v4Addr == 0) {
         NpBlockFlow(ctx, ClassifyOut);
+        return;
+    }
+    /* Fail closed when the flow's local address is not the rule's target:
+     * an explicit UDP bind to another NIC that the redirect layers did not
+     * rewrite (compat mode) or that was bound while the target was cut off
+     * must never fall back to the default NIC. */
+    if (localAddr != match.v4Addr && localAddr != RtlUlongByteSwap(match.v4Addr)) {
+        NpBlockFlow(ctx, ClassifyOut);
     }
 }
 
@@ -885,6 +893,12 @@ static VOID NTAPI NpClassifyAuthConnectV6(
         return; /* already blocked */
     }
     if ((match.cutoff & NETPICKER_CUTOFF_V6) || NpIsZeroV6(match.v6Addr)) {
+        NpBlockFlow(ctx, ClassifyOut);
+        return;
+    }
+    if (!RtlEqualMemory(
+            InFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16,
+            match.v6Addr, 16)) {
         NpBlockFlow(ctx, ClassifyOut);
     }
 }

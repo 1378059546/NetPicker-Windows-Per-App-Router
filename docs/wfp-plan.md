@@ -122,11 +122,18 @@ Rule {
   - 目的：TCP 建连时改写本地源地址为目标网卡 IP（远端不变，无需代理）。
   - 承担全部 TCP 源地址选择；loopback 流不改写。
 - `FWPM_LAYER_ALE_AUTH_CONNECT_V4` / `V6`
-  - 目的：**fail-closed 阻断**。命中规则的绑定应用在目标网卡不可用（`cutoff=1`）或规则缺少当前地址族目标时，在此层 `FWP_ACTION_BLOCK`。
+  - 目的：**fail-closed 阻断**。命中规则的绑定应用在目标网卡不可用（`cutoff=1`）、规则缺少当前地址族目标，或新建流程的本地地址不是规则目标地址时，在此层 `FWP_ACTION_BLOCK`。
+  - 本地地址检查兜住两类泄漏：`compat` 模式未改写的显式 UDP 绑定，以及目标网卡 cutoff 期间创建、NIC 恢复后仍绑定在默认网卡的 socket；这些流程不会回落到默认网卡。
   - 重定向层不能阻断（返回 BLOCK 会被 WFP 忽略），所以真正的阻止必须放在这里；未阻断的流不改 `actionType`，不影响 Windows 防火墙等其它过滤。
   - 不在此层做源地址改写。
+- `FWPM_LAYER_OUTBOUND_IPPACKET_V4` / `V6`（内核出站守卫，零看门狗窗口）
+  - 目的：**阻断既有 socket / 既有连接 / 旧源地址从其它网卡漏出**。包完成路由后检查源地址是否等于某条启用规则的目标地址（含每族 cutoff 保留的目标地址与驱动记录的旧目标 stale 列表），且该族 cutoff 或出站 `IP_LOCAL_INTERFACE` LUID ≠ 规则 `ifLuid` 时直接丢弃包；loopback/自连豁免。
+  - 不依赖用户态轮询：网卡拔线/禁用/断链瞬间即由内核阻断，不存在“看门狗还没来得及置 cutoff”的泄漏窗口。
+  - 规则 `SET_RULES` 时若同一 app 旧目标与新目标不同，驱动记录旧目标 stale 项并绑定新规则 `ifLuid`（0 = 阻断所有出口）；绑回旧目标或清空规则时清理，不改变规则结构体布局。
 
-> WFP 对象总数：1 provider + 1 sublayer + 6 callout + 6 filter（Bind/Connect/AuthConnect × V4/V6）。`wfp_setup.exe` 必须与驱动同版本重建，旧版只注册 bind 层。
+> WFP 对象总数：1 provider + 1 sublayer + 8 callout + 8 filter（Bind/Connect/AuthConnect/OutboundGuard × V4/V6）。`wfp_setup.exe` 必须与驱动同版本重建，旧版只注册 bind 层。
+>
+> 规则 `cutoff` 为按地址族位掩码（bit0=IPv4，bit1=IPv6，兼容旧规则 `cutoff=1` 映射为两族）；双栈规则某一族不可用时只阻断该族，另一族仍可正常分流。
 
 ### 可选/后续
 - `FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4/V6`：观测/诊断端口分配问题。
@@ -138,7 +145,8 @@ Rule {
 3. 查规则表（只读）。无命中 -> `permit`。
 4. 解析目标源地址：
    - IPv4：目标网卡主地址；IPv6 同理（link-local 需注意 scope/接口）。
-   - 若网卡无可用地址（`cutoff=1`）或规则缺少该地址族目标：在 `ALE_AUTH_CONNECT` 层 `block`（fail-closed，绑定应用不回落默认网卡）；未绑定应用不在规则内，不受影响。
+   - 若网卡无可用地址（`cutoff=1`）、规则缺少该地址族目标，或 `ALE_AUTH_CONNECT` 看到的本地地址不是目标地址：在该层 `block`（fail-closed，绑定应用不回落默认网卡）；未绑定应用不在规则内，不受影响。
+   - 正常路径下 connect redirect / bind redirect 先改写本地地址为目标 IP，再进入 `ALE_AUTH_CONNECT`；显式 UDP bind 只有 `strict` 模式会改写，`compat` 未改写时会被本地地址检查阻断（不会泄漏到默认网卡）。
 5. bind-redirect：
    - 仅当本地地址为通配（`0.0.0.0`/`::`）或策略允许覆盖时改写。
    - 端口为 0 保持 0（系统分配临时端口）；非 0 谨慎处理冲突。
@@ -155,7 +163,7 @@ Rule {
 5. **Loopback 豁免**：默认豁免 `127.0.0.1/::1`，防止 IPC 自毁。
 6. **UWP**：MVP 先不承诺；V1 用 `ALE_PACKAGE_ID` 匹配并实测 Store 应用/Win32 broker。
 7. **IPv6**：MVP 可先 IPv4 打通 + IPv6 开关；若目标环境有 IPv6 游戏/QUIC，再补齐 V6。
-8. **Fail 模式（2026-12-17 调整）**：绑定应用一律 **fail-closed**——目标网卡不可用或缺少对应地址族目标时阻断，绝不回落到默认网卡。`compat`/`strict` 只控制显式 bind 是否改写，不再表示“失败回退”。未绑定应用保持系统默认行为。
+8. **Fail 模式（2026-12-17 调整，2026-12-18 强化）**：绑定应用一律 **fail-closed**——目标网卡不可用、缺少对应地址族目标、或新流程本地地址不是目标地址时阻断，绝不回落到默认网卡。`compat`/`strict` 只控制显式 bind 是否改写（`strict` 改写，`compat` 不改写并由 AUTH_CONNECT 本地地址检查阻断），不再表示“失败回退”。GUI 新建规则默认使用 `strict`（并在应用列表显示模式、支持切换严格/兼容），因为 TIM/QQ/游戏等 UDP 客户端常显式绑定本地网卡，`compat` 无法把它们改写到目标网卡。未绑定应用保持系统默认行为。
 
 ---
 
@@ -209,6 +217,25 @@ Rule {
 > 验证 GUI 自动加载规则、fail-closed 阻断（`cutoff=1`）、切到 USB/RNDIS 网卡改写成功、
 > 优雅关闭释放规则（`rulesLoaded=0`）、首次打开界面可用；全程宿主机联网正常，测试后规则清空、
 > 无残留进程，详见 `docs/wfp-compat-matrix.md` 的“宿主机（真机）安全验证（2026-12-17）”。
+>
+> 进度（2026-12-17，零泄漏加固 + 常驻体验）：新增 `FWPM_LAYER_OUTBOUND_IPPACKET_V4/V6`
+> 出站守卫 callout、每地址族 cutoff、旧目标地址（stale）阻断、同一网卡 IP 变化自动跟随；
+> GUI 内置 180ms 常驻看门狗（不依赖“实时监控”开关，与编辑/下发共用锁串行化，快照失败跳过本轮）；
+> 新增关闭窗口最小化到托盘驻留（托盘可“显示主界面/退出并释放规则”）、高权限登录计划任务
+> `NetPickerAutostart` 开机自启（`--minimized`，启动时核对真实任务状态）、`.lnk` 规则解析与
+> 历史坏路径自动修复。隔离 VM 已验证：每族 cutoff、既有 UDP/TCP 连接泄漏阻断、改绑换卡/
+> 无 LUID 全阻断、网卡物理断开 8s 零泄漏与重连恢复、GUI 看门狗断链/恢复、IP 变化跟随 1.2s、
+> 托盘驻留/退出释放、自启状态同步；宿主机已升级部署新驱动/agent/GUI 并验证守卫过滤器注册、
+> 规则自动加载、默认路由与联网正常。
+>
+> 进度（2026-12-18，显式绑定 UDP 泄漏修复）：真机报告 USB 网卡禁用后 Edge 被阻断但 TIM 仍可发消息。
+> 根因：TIM 通过 `Get-NetUDPEndpoint` 确认显式绑定默认网卡 `192.168.2.47`（不是通配绑定），旧 GUI 新建
+> 规则固定为 `compat`，显式 bind 不改写且既有 UDP flow 在 cutoff 前已放行，源地址不等于规则目标地址，
+> 出站守卫不命中。修复：1）驱动 `ALE_AUTH_CONNECT_V4/V6` 增加本地地址必须等于规则目标地址检查，
+> 显式绑定到非目标地址的新流程（含 target cutoff 期间建的 socket、compat 显式 bind）一律阻断；
+> 2）GUI 新规则默认 `strict`，应用列表新增“模式”列与“切换严格/兼容”按钮；宿主 `rules.json` 全部切为
+> `strict`。VM 验证见 `docs/wfp-compat-matrix.md` 的 2026-12-18 小节；宿主机已部署新驱动/GUI（规则 4 条
+> `mode=1`、`cutoff_v4=1` 推送成功），TIM 需完全退出重启以清掉旧的显式绑定 socket。
 
 ---
 
@@ -220,10 +247,14 @@ Rule {
 | UDP（DNS/QUIC/自写 UDP demo） | 出口 IP = 选定网卡 IP |
 | 未命中应用 | 行为与原系统一致 |
 | 网卡禁用/无 IP（绑定应用） | 新连接被阻断（fail-closed），UI 显示“已阻断(网卡不可用)”，不回落默认路由 |
-| 网卡恢复/IP 回来 | 自动恢复 `cutoff=0`，新连接重新走目标网卡 |
-| 关闭 GUI | 驱动规则与注册表 blob 清空，系统立即恢复默认行为；`rules.json` 保留 |
+| 网卡拔线/断链瞬间（既有 socket/TCP 流） | 内核出站守卫立即阻断，零看门狗窗口，不从其它网卡泄漏 |
+| 改绑到另一网卡/无 LUID | 旧源地址发出即被守卫阻断；绑回原目标或清空规则后恢复 |
+| 网卡恢复/IP 回来/同网卡 IP 变化 | 自动恢复 `cutoff=0` 并跟随新主 IP，新连接走新地址；旧 IP 旧连接仍需重启应用 |
+| 关闭 GUI | 默认清空驱动规则与注册表 blob，系统立即恢复默认行为；`rules.json` 保留 |
+| 托盘驻留 | 开启后关闭仅隐藏，规则持续生效；托盘“退出并释放规则”清空驱动规则并退出 |
 | loopback/本机 IPC | 不受影响 |
-| 已显式 bind 本地 IP 的应用 | 按配置跳过/覆盖，行为可解释 |
+| 已显式 bind 本地 IP 的应用（如 TIM/游戏） | `strict` 改写到目标网卡；`compat` 或 cutoff 期间建立的错源流程在 `ALE_AUTH_CONNECT` 被阻断，不回落默认网卡 |
+| 目标网卡恢复后，cutoff 期间启动且未重启的应用 | 新 flow 本地地址仍非目标，被 `ALE_AUTH_CONNECT` 阻断；重启应用后重新绑定目标网卡 |
 | IPv6（若启用） | V6 出口正确；无 V6 地址时按策略处理 |
 | 服务/驱动停止 | 可控回滚（不残留导致断网） |
 | 高并发连接 | 无明显延迟、无 BSOD、无规则表竞争问题 |

@@ -899,8 +899,8 @@ class App(BaseTk):
         # 右：应用列表
         app_box = ttk.LabelFrame(body, text="已绑定的应用（拖入 .exe/.lnk 到下方列表即可添加）", padding=8)
         app_box.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        self.app_tree = ttk.Treeview(app_box, columns=("app", "nic", "proto", "state"), show="headings", height=8)
-        for col, text, w in (("app", "应用", 260), ("nic", "绑定网卡IP", 140), ("proto", "协议", 60), ("state", "状态", 150)):
+        self.app_tree = ttk.Treeview(app_box, columns=("app", "nic", "proto", "mode", "state"), show="headings", height=8)
+        for col, text, w in (("app", "应用", 240), ("nic", "绑定网卡IP", 130), ("proto", "协议", 55), ("mode", "模式", 55), ("state", "状态", 145)):
             self.app_tree.heading(col, text=text)
             self.app_tree.column(col, width=w, anchor="w")
         self.app_tree.pack(fill="both", expand=True)
@@ -925,8 +925,9 @@ class App(BaseTk):
         ttk.Button(row, text="浏览", command=self.browse_app).pack(side="left")
         ttk.Button(row, text="添加", command=self.add_app).pack(side="left", padx=6)
         ttk.Button(row, text="删除选中", command=self.remove_app).pack(side="left")
+        ttk.Button(row, text="切换严格/兼容", command=self.toggle_mode).pack(side="left", padx=6)
 
-        ttk.Label(app_box, text="提示：添加后立即生效；已建立的老连接需要重启对应程序。", style="Sub.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(app_box, text="提示：添加后立即生效；“严格”会强制改写显式绑定（TIM 等 UDP 应用必须），老连接需重启对应程序。", style="Sub.TLabel").pack(anchor="w", pady=(6, 0))
 
         # 监控
         mon = ttk.LabelFrame(self, text="实时监控", padding=8)
@@ -1286,7 +1287,8 @@ class App(BaseTk):
                 state = f"⛔ 部分阻断({fams})"
             else:
                 state = "生效"
-            self.app_tree.insert("", "end", values=(r.get("app", ""), target, r.get("proto", ""), state))
+            mode = "严格" if str(r.get("mode", "compat")).lower() == "strict" else "兼容"
+            self.app_tree.insert("", "end", values=(r.get("app", ""), target, r.get("proto", ""), mode, state))
 
     def refresh_monitor(self) -> None:
         """启动一次后台采样；结果通过队列回传 UI 线程（不在子线程碰 Tk）。"""
@@ -1404,7 +1406,7 @@ class App(BaseTk):
             rule_by_base[b] = r
         for iid in self.app_tree.get_children():
             vals = list(self.app_tree.item(iid, "values"))
-            if len(vals) < 4:
+            if len(vals) < 5:
                 continue
             app = str(vals[0])
             target = str(vals[1])
@@ -1433,7 +1435,7 @@ class App(BaseTk):
                     state = "⚠️ 旧连接"
                 else:
                     state = "…"
-            vals[3] = state
+            vals[4] = state
             self.app_tree.item(iid, values=tuple(vals))
 
     def refresh_nic_traffic(self) -> None:
@@ -1718,7 +1720,7 @@ class App(BaseTk):
                         return
                     rules = load_rules()
                     for p in paths:
-                        rule = rulectl._normalize_rule(p, ip, "both", "compat")
+                        rule = rulectl._normalize_rule(p, ip, "both", "strict")
                         if v6:
                             rule["ipv6"] = v6
                         if luid:
@@ -1765,6 +1767,43 @@ class App(BaseTk):
             except Exception as e:
                 self._log_error("remove_app", e)
                 self._events.put(("status", f"删除失败: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def toggle_mode(self) -> None:
+        """切换选中应用的规则模式：严格（强制改写显式绑定）<-> 兼容。"""
+        sel = self.app_tree.selection()
+        if not sel:
+            messagebox.showinfo(APP_TITLE, "请先在应用列表中选中一条规则。")
+            return
+        app = self.app_tree.item(sel[0], "values")[0]
+
+        def work():
+            try:
+                with self._ops_lock:
+                    if self._exiting:
+                        return
+                    rules = load_rules()
+                    new_mode = None
+                    for r in rules:
+                        if str(r.get("app", "")).lower() == str(app).lower():
+                            cur = str(r.get("mode", "compat")).lower()
+                            new_mode = "compat" if cur == "strict" else "strict"
+                            r["mode"] = new_mode
+                            break
+                    if new_mode is None:
+                        return
+                    apply_cutoff(rules)
+                    rulectl._save_state(rules)
+                    rulectl._push_rules(rules)
+                    self._pushed_sig = rulectl.rules_signature(rules)
+                    self.active = True
+                label = "严格" if new_mode == "strict" else "兼容"
+                self._events.put(("status", f"已切换规则模式: {os.path.basename(str(app))} -> {label}（老连接需重启应用）"))
+                self._events.put(("refresh_apps",))
+            except Exception as e:
+                self._log_error("toggle_mode", e)
+                self._events.put(("status", f"切换模式失败: {e}"))
+
         threading.Thread(target=work, daemon=True).start()
 
     # ---------- 退出 / 托盘 ----------

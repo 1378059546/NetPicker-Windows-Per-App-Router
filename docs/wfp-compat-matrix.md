@@ -1,7 +1,7 @@
 # NetPicker WFP 兼容性矩阵（PoC-3）
 
-> 状态：PoC-1/PoC-2/PoC-3 已闭环（显式 bind strict、TCP connect 重定向、IPv6 改写、服务化自启动）；2026-12-17 新增 **ALE_AUTH_CONNECT 层 fail-closed 阻断 + 内核出站守卫（零看门狗窗口）+ 旧目标地址阻断 + 每地址族 cutoff + GUI 180ms 看门狗 + 托盘驻留/开机自启/.lnk 解析**，已在隔离 VM 与宿主机验证；UWP/AppContainer 仍待补齐。  
-> 测试日期：2026-12-12（本机）、2026-12-14（Hyper-V VM）、2026-12-17（Hyper-V VM + 宿主机）  
+> 状态：PoC-1/PoC-2/PoC-3 已闭环（显式 bind strict、TCP connect 重定向、IPv6 改写、服务化自启动）；2026-12-17 新增 **ALE_AUTH_CONNECT 层 fail-closed 阻断 + 内核出站守卫（零看门狗窗口）+ 旧目标地址阻断 + 每地址族 cutoff + GUI 180ms 看门狗 + 托盘驻留/开机自启/.lnk 解析**；2026-12-18 修复 **显式绑定 UDP（TIM 等）泄漏**（AUTH_CONNECT 本地地址必须等于目标 + GUI 默认 strict/模式切换），已在隔离 VM 与宿主机验证；UWP/AppContainer 仍待补齐。  
+> 测试日期：2026-12-12（本机）、2026-12-14（Hyper-V VM）、2026-12-17（Hyper-V VM + 宿主机）、2026-12-18（Hyper-V VM + 宿主机）  
 > 环境：Windows x64，testsigning on，BFE running，WDK 10.0.19041 + VS2019 BuildTools  
 > 驱动：`build/poc0/NetPickerWfp.sys`（KMDF control device `\\.\NetPickerWfp`，`driverVersion=2`）  
 > WFP 对象：1 provider + 1 sublayer + **8 callout + 8 filter**（BindRedirect V4/V6、ConnectRedirect V4/V6、AuthConnect V4/V6、OutboundGuard V4/V6）  
@@ -217,14 +217,36 @@
 
 宿主机验证后状态：驱动 `FCAFF7F5190C1EA3`、新 agent、新 GUI 已就位；`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running（自动启动）；`rulesLoaded=0`，`RuleSetV1` 与 `rules.json` 均不存在；无残留 NetPicker 进程与看门狗进程；最终 curl `223.5.5.5` / `223.6.6.6` 均 `exit=0 http=404`。说明：宿主机测试未做“禁用网卡”动作（该转换已在 VM 验证）；未在宿主机重启（重启回放已在 VM 验证）。
 
+### 显式绑定 UDP 泄漏修复（2026-12-18，VM + 宿主机）
+
+真机现象：TIM 绑定到 USB 网卡（`192.168.100.100`，ifLuid `1689399699963904`）后禁用 USB 网卡，Edge 被阻断但 TIM 仍可发消息。
+定位：`Get-NetUDPEndpoint` 显示 TIM（PID 8788）存在 `192.168.2.47:54271`（默认有线网卡显式源地址），而通配绑定在 PowerShell 中会显示 `0.0.0.0`（已用 Python UDP 对照验证：wildcard+connect 显示 `0.0.0.0`，显式 bind 显示具体 IP）。旧 GUI 新建规则固定 `compat`，`compat` 不改写显式 unicast bind，TIM 的 UDP socket 留在默认网卡；cutoff 前已授权的 UDP flow 不再触发 `ALE_AUTH_CONNECT`，出站守卫只匹配“源地址 == 目标地址（192.168.100.100）”，因此 `192.168.2.47` 的 TIM 包不被守卫命中。
+
+修复：
+- 驱动 `ALE_AUTH_CONNECT_V4/V6` 增加本地地址检查：规则族可用时，若流程本地地址不等于规则目标地址（V4 接受 host/network 两种字节序）则 `FWP_ACTION_BLOCK`。覆盖 `compat` 未改写的显式 UDP 绑定，以及目标网卡 cutoff 期间创建、恢复后仍绑定默认网卡的 socket。
+- GUI 新建规则默认 `strict`；应用列表新增“模式”列（严格/兼容）与“切换严格/兼容”按钮；宿主 `rules.json` 4 条规则全部改为 `strict`。
+- 构建产物：驱动 `NetPickerWfp.sys` SHA256 前缀 `94645EA59F03ACC6`；GUI `NetPicker.exe` `7BA9CB8F2BB80AC8`（12,827,470 字节），同步部署到 `dist\NetPicker-v2` 与 `dist\NetPickerWFP`；旧文件备份 `backup\host-20261218-1000\`。
+
+| 场景 | 规则/操作 | 结果 | 证据（VM） |
+|---|---|---|---|
+| TCP 正常路径（本地==目标） | 规则 `python.exe → 172.24.106.146`（NIC1，真实上网）strict cutoff=0 | PASS | TCP 连接 `223.5.5.5:80` 成功，`local=172.24.106.146`，HTTP 响应 `HTTP/1.0 404` |
+| TCP connect redirect 后本地==目标（NIC2 出口） | 规则 `python.exe → 10.77.0.2`（NIC2）strict + 默认路由临时指向 NIC2；非阻塞 connect 2s | PASS | `tx2 2065→2070`（SYN 从 NIC2 发出），`packetsBlocked 0→0`，证明 AUTH_CONNECT 看到的本地地址已是改写后的目标 |
+| UDP 正常路径 | 规则 `python.exe → 172.24.106.146`（NIC1）strict；显式 bind NIC1、通配 bind | PASS | 两次 DNS 查询均 `recv 61` |
+| `compat` 显式绑定错源（目标可用） | 规则 `python.exe → 10.77.0.2`（NIC2）compat cutoff=0；Python 显式 bind `172.24.106.146` 发 UDP DNS | PASS（被阻断） | DNS `TimeoutError`；`packetsBlocked +1`（显式 bind 与 sendto 各 +1），不再从默认网卡发出 |
+| `strict` + cutoff 期间新流程（TIM 场景） | 规则 `python.exe` cutoff=v4 目标 `192.168.100.100` strict；显式 bind NIC1 发 UDP | PASS（被阻断） | DNS `TimeoutError`；`packetsBlocked 2→3`（+1） |
+| strict 显式 bind 改写 | 规则 `python.exe → 10.77.0.2` strict cutoff=0；显式 bind `172.24.106.146` 后查 `Get-NetUDPEndpoint` | PASS | `getsockname`/endpoint 均变为 `10.77.0.2`；compat 下保持 `172.24.106.146`；通配绑定两种模式均改写 |
+| 回归 `vm_guard1.ps1` | 新驱动下 NIC2 禁用/恢复探针测试 | PASS | NIC2 断开期间 `tx2=0`、无探针从 NIC1 漏出；恢复后 `tx2 0→16→40→51`，探针继续成功 |
+
+宿主机部署后状态（2026-12-18 09:58）：驱动 `94645EA59F03ACC6` 与 GUI `7BA9CB8F2BB80AC8` 已部署到两个 dist 目录；服务 Running；OutboundGuard V4/V6 filters 存在；新 GUI 自动加载 4 条规则 `mode=1`、`cutoff_v4=1`（USB 已禁用），注册表 blob 4 条 `mode 1`；`packetsBlocked` 持续增长（Edge 被阻断）；无 `gui.log`；默认路由/联网正常。TIM 旧进程（PID 8788，启动于 09:19）仍保留修复前创建的显式绑定 socket `192.168.2.47:54271`，需完全退出并重启 TIM 后按新规则阻断；未由脚本强制关闭用户 IM。
+
 ## 关键实现说明（影响可用性）
 
 - `ALE_BIND_REDIRECT` 需要 **可写层数据**：使用 `FwpsAcquireClassifyHandle0` + `FwpsAcquireWritableLayerDataPointer0` + `FwpsApplyModifiedLayerData0`。直接写 `LayerData` 不生效（已修复）。
 - bind 改写范围：`compat` 仅 wildcard bind（`0.0.0.0` / `::`）；`strict` 额外改写显式单播 bind（v4 跳过 `127/8`、组播、广播、`169.254/16`；v6 跳过 `::1`、`ff00::/8`、`fe80::/10`）。**bind 层仅处理 UDP**：TCP 的 bind（尤其是隐式 loopback bind）不改写，避免破坏进程内 socketpair。
 - `ALE_CONNECT_REDIRECT` 只改本地源地址（`FWPS_CONNECT_REQUEST0->localAddressAndPort`），远端不动，因此不需要代理/redirect handle；只对 TCP 生效，承担全部 TCP 源地址选择。loopback 流（本地或远端为 `127/8`、`::1`、`::ffff:127/8`）直接放行不改写。V4/V6 同语义。
-- **Fail-closed 在 `ALE_AUTH_CONNECT_V4/V6` 落地**：重定向层不能阻断；命中规则的绑定应用在 `cutoff=1`（目标网卡不可用）或规则缺少对应地址族目标时被阻断（TCP `connect` / UDP 首包），不会回落到默认网卡。非绑定应用、loopback 以及防火墙决定都不受影响（未阻断时不改 `actionType`）。`compat`/`strict` 现在只描述显式 bind 是否改写，不再表示“失败回退系统默认路由”。
+- **Fail-closed 在 `ALE_AUTH_CONNECT_V4/V6` 落地**：重定向层不能阻断；命中规则的绑定应用在 `cutoff=1`（目标网卡不可用）、规则缺少对应地址族目标、或新建流程的本地地址不等于规则目标地址时被阻断（TCP `connect` / UDP 首包），不会回落到默认网卡。非绑定应用、loopback 以及防火墙决定都不受影响（未阻断时不改 `actionType`）。`strict` 负责把显式 UDP bind 改写到目标地址；`compat` 不改写显式 bind，但错源流程会被本地地址检查阻断（fail-closed 而非回退）。GUI 新建规则默认 `strict`，并支持在应用列表切换严格/兼容。
 - GUI 每秒 tick 驱动实时监控 + `_sync_cutoff`：目标地址消失/网卡禁用 → `cutoff=1` 下发阻断；恢复 → `cutoff=0`；仅变化时重推，失败自动重试；关闭窗口清空驱动规则与注册表 blob（保留 `rules.json`）。
-- 服务化：`wfp_setup.exe install-service` 注册 `NetPickerWfpAgent`（LocalSystem、自动启动、依赖驱动服务），服务内保持动态 BFE 会话（注册 6 个 callout + 6 个 filter）并在 BFE 重启后自愈；规则表同时持久化到 `HKLM\SOFTWARE\NetPicker\RuleSetV1`，开机自动重放（回放失败每 2s 重试，直到驱动设备就绪）。
+- 服务化：`wfp_setup.exe install-service` 注册 `NetPickerWfpAgent`（LocalSystem、自动启动、依赖驱动服务），服务内保持动态 BFE 会话（注册 8 个 callout + 8 个 filter）并在 BFE 重启后自愈；规则表同时持久化到 `HKLM\SOFTWARE\NetPicker\RuleSetV1`，开机自动重放（回放失败每 2s 重试，直到驱动设备就绪）。
 - 匹配支持：文件名（大小写不敏感）或完整路径/路径后缀匹配（兼容 `C:\...` 与 `\Device\HarddiskVolume...\...` 形态的后缀比对）；`*` 仅用于调试。
 - 规则控制面：`rulectl.py add-rule/remove-rule/list-rules/refresh`，状态在 `%ProgramData%\NetPicker\rules.json`；`refresh` 重新解析接口别名对应的 IPv4（NIC 变更后手动触发）。
 - 当前规则来源：`SET_RULES`（最多 32 条，首条命中即应用）+ `SET_TARGET_V4`（PoC-1 兼容回退）。
