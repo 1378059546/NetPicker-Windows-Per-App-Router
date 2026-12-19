@@ -245,7 +245,7 @@
 
 实现：
 - 驱动（`driver/callout.c` / `driver.c` / `driver.h`）：`SET_RULES` 接受零目标 strict 规则（`ifLuid=0`、v4/v6 目标为 0），`ALE_AUTH_CONNECT_V4/V6` 对零目标规则命中即 `FWP_ACTION_BLOCK`（新 TCP 连接被拒、新 UDP 首包被阻断）；`NpAbortBlockedFlows` 使用 `FwpsFlowAbort0` 对已跟踪的既有 TCP/UDP 流按应用中止；规则计数/状态统计正常。构建产物 `build\poc0\NetPickerWfp.sys` SHA256 前缀 `64F3C30C8C3EA1AF`。
-- 用户态：`netpicker_core.py`（规则/断网持久化，`C:\ProgramData\NetPicker\blocked_apps.json`；`merge_rules` 将分流规则与断网零目标规则合并、上限 32 条、同应用以断网优先；看门狗 180ms；`TrayIcon`；`NetPickerAutostart` 计划任务 `--minimized`；网卡/IP 变化 `apply_cutoff` 自动跟随新主 IP）；`netpicker_qt.py`（`NetPickerBackend` 属性/槽；`QFileDialog` 使用 `DontUseNativeDialog`）；`netpicker_main.py`（入口、QML 资源查找、管理员重启、单实例互斥 `Global\NetPickerGuiSingleton_v1`）；`qml/`（Qt Quick 界面，`SparkChart` 自绘曲线，不依赖 QtCharts）。
+- 用户态：`netpicker_core.py`（规则/断网持久化，`C:\ProgramData\NetPicker\blocked_apps.json`；`merge_rules` 将分流规则与断网零目标规则合并、上限 32 条、同应用以断网优先；看门狗 180ms；`TrayIcon`；`NetPickerAutostart` 计划任务 `--minimized`；网卡/IP 变化 `apply_cutoff` 自动跟随新主 IP）；`netpicker_qt.py`（`NetPickerBackend` 属性/槽；`QFileDialog` 2026-12-19 起恢复系统原生对话框，图标提取改用 `SHGetFileInfoW` + `QImage.fromHICON`，见下文）；`netpicker_main.py`（入口、QML 资源查找、管理员重启、单实例互斥 `Global\NetPickerGuiSingleton_v1`）；`qml/`（Qt Quick 界面，`SparkChart` 自绘曲线，不依赖 QtCharts）。
 - 拖放：内部拖拽为 QML `Drag.Automatic` + `text/plain` 的 `np:block:`/`np:unblock:` 标记；外部文件 URL 由后端 `_urls_to_paths` 转为本地路径；`BlockPage.qml` 的 DropArea 同时接受外部 URL（`Qt.CopyAction`）与内部拖拽（`Qt.MoveAction`）。
 - 打包：`build/gui-spec/NetPicker.spec` 打包 `qml/`、`assets/FBI.ico` 与 PySide6 `qml/` 模块；冻结产物 `build\gui-dist\NetPicker.exe` SHA256 前缀 `BDD4E17B46F669F6`（174,845,340 字节），部署到 `dist\NetPicker-v2\NetPicker.exe` 与 `dist\NetPickerWFP\NetPicker.exe`。
 
@@ -259,7 +259,7 @@
 | 断网列表实机持久化 | 宿主通过界面断网 4 个 Adobe 后台服务后重启 GUI 到最终构建 | PASS | `blocked_apps.json` 4 条被自动加载并与 4 条分流规则合并为 8 条下发（`RuleSetV1.ruleCount=8`），界面显示 分流应用 4 / 断网应用 4 / 生效规则 8/32 |
 | 关联进程自动打包 | 核心/后端测试（临时状态目录 + 真实 UniGetUI 安装目录只读扫描） | PASS | `find_related_executables` 对 `UniGetUI.Avalonia.exe` 检出 8 个关联程序（`pinget.exe`、`UniGetUI.exe`、`UniGetUI Elevator.exe`、`UniGetUI.Installer.exe`、`WingetUI.exe`、`winget.exe`、`WindowsPackageManagerServer.exe`、`UniGetUI Elevator (Legacy).exe`）；`_block_paths` 加入主程序时自动追加 8 个关联项（列表分组显示“关联 / 随主程序加入”），拖回主程序级联移除全部 9 项；规则接近 32 条时优先保障主程序并提示；Downloads 等共享目录不扫描避免误伤；`exclude_keys` 避免抢占已在分流列表中的 exe |
 | 分流关联进程同步 | 后端测试（临时状态目录 + 模拟下发） | PASS | `addApps` 绑定 `UniGetUI.Avalonia.exe` 自动生成 9 条分流规则（主程序 + 8 个 `related/group` 关联规则，同一目标）；`toggleMode` 主程序同步切换 8 个关联规则为兼容；改绑另一网卡后 9 条规则目标全部更新；删除主程序级联删除 9 条；把该主程序加入断网时 8 个关联程序同样被断网（`merge_rules` 断网优先，解锁后分流规则恢复）；32 条预算下仅加主程序并提示；已独立断网的 `pinget.exe` 不被分流覆盖 |
-| 手动选择对话框 | 源码全量 GUI 测试调用 `pickApps("split")` 并自动关闭 | PASS | `DontUseNativeDialog` 下对话框正常打开/关闭，`pickApps` 返回，faulthandler 日志 0 字节；修复前 native 对话框反复记录 `Windows fatal exception: code 0x8001010e` |
+| 手动选择对话框 | 源码全量 GUI 测试调用 `pickApps("split")` 并自动关闭 | PASS | 历史记录：`DontUseNativeDialog` 曾临时规避原生对话框触发的 `Windows fatal exception: code 0x8001010e`；2026-12-19 已定位根因（`QFileIconProvider.pixmap()`）并恢复系统原生对话框，零异常日志，见下文 |
 | 单实例 | 进程 A 持锁时进程 B 调用 `_acquire_single_instance()` | PASS | B 返回 False 并立即找到已有窗口；`--demo`/`--screenshot` 不占用单实例锁 |
 
 宿主机部署后状态（2026-12-18 11:42）：`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；驱动 `64F3C30C8C3EA1AF` 与 Qt GUI `BDD4E17B46F669F6` 已部署到两个 dist 目录（旧文件备份 `backup\host-20261218-1124\`）；`rules.json` 4 条 strict 分流规则保持不变，另有 4 条断网规则（Adobe 后台服务，界面操作写入 `blocked_apps.json`），合并后 8 条规则已下发（`RuleSetV1.ruleCount=8`），界面显示“分流应用 4 / 断网应用 4 / 生效规则 8/32”；无崩溃/QML 日志；宿主机网卡/路由/防火墙配置未改动。
@@ -277,6 +277,33 @@
 | 宿主机部署实跑 | 替换 `dist\NetPicker-v2\NetPicker.exe` 等三处并重启 GUI（旧文件备份 `backup\host-20261219-0915\`） | PASS | 窗口在副屏正常显示；SplitPage 实机显示累计流量并按流量增长（`traffic_stats.json` 自动更新）；`RuleSetV1.ruleCount=17`、`rulesLoaded=1`；无新 QML/崩溃日志 |
 
 宿主机验证后状态（2026-12-19 09:15）：驱动保持 `64F3C30C8C3EA1AF`，GUI 更新为 `9CB96F15ABAD59A4`（174,862,225 字节）并同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；`rules.json` 4 条分流 + `blocked_apps.json` 13 条断网合并 17 条已下发；两默认路由（USB ifIndex 25 / 以太网 ifIndex 12）、三张网卡、防火墙三配置保持启用、外网访问 200；旧版文件与状态已备份。
+
+### 应用选择窗口 + 系统原生文件对话框 + 按目标网卡过滤（2026-12-19，Qt GUI）
+
+目标：分流页“添加应用”改为应用选择窗口（左侧本机应用列表可搜索/筛选/多选，右侧已选应用可移除，显示当前目标网卡，支持“浏览文件…”调用 Windows 原生文件选择窗口），确认后立即绑定并返回分流页；同时分流页“已绑定应用”只显示当前所选目标网卡的应用，避免切换网卡时误以为全部应用被改绑；断网页“手动选择”也恢复使用系统原生文件对话框。
+
+改动：
+- `netpicker_core.py`：新增 `list_installed_apps()`（只读扫描 `ProgramData`/`APPDATA` 开始菜单 Programs 与公共/用户桌面 `.lnk`，最多 4 层目录、3000 个快捷方式；经 `launcher.resolve_shortcut` 解析真实 exe；过滤卸载/帮助/说明/更新器/安装器/系统目录/不存在目标，按路径去重）与 `build_app_catalog()`（合并已安装应用与 `list_running_apps`，运行中优先、路径大小写/斜杠不敏感去重）。
+- `netpicker_qt.py`：新增 `appCatalogChanged` 信号、`appCatalog` 属性、`refreshCatalog()` 槽（启动后 900ms 及每次打开选择窗口时后台扫描并更新缓存）；新增 `browseApps()` 槽返回原生对话框所选路径；`_pick_files_native()` 改用系统原生 `QFileDialog.getOpenFileNames`（移除 `DontUseNativeDialog`，保留 `NETPICKER_NON_NATIVE_DIALOG=1` 仅作测试兜底）；取消 `QFileIconProvider.pixmap()`，改用 `shell32.SHGetFileInfoW` 取 HICON + `QImage.fromHICON` 保存 PNG 图标。
+  - **关键根因**：原生对话框打开后反复触发 `Windows fatal exception: code 0x8001010e`（`RPC_E_WRONG_THREAD` 首次机会异常）并非 `QFileDialog` 本身，而是 `QFileIconProvider.icon().pixmap()` 的副作用；替换图标提取后原生对话框全流程 faulthandler 日志 0 字节。
+  - demo 种子新增“以太网 192.168.2.47”上的 Steam 分流规则与 11 个已安装应用，便于验证双网卡过滤与选择窗口。
+- `qml/components/AppPicker.qml`（新增）：模态 Popup；左侧应用清单支持按名称/路径搜索及“全部 / 运行中 / 已安装”筛选、勾选多选、真实图标显示；右侧已选列表可逐个移除；顶部显示目标网卡，底部“浏览文件…”→`backend.browseApps()`，“确定绑定”→`backend.addApps(paths)` 并关闭；未选应用或未选网卡时禁用确认。
+- `qml/Main.qml`：分流页右上角“添加应用”改为打开 `AppPicker`。
+- `qml/pages/SplitPage.qml`：按当前 `selectedIp` 过滤 `splitRules` 后再交给 `Grouping.collapse`；卡片标题/副标题动态显示当前网卡与隐藏的其他网卡主程序数量；新增底部提示条；空状态按当前网卡与隐藏数量给出说明。
+
+| 场景 | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 已安装应用清单 + 合并 | `build\catalog_test.py`（临时目录 + 注入 resolver 单测，加宿主机只读扫描） | PASS | 重复快捷方式/跨目录去重；`uninstall`/`read me`/`updater.exe`/`unins*`/非 exe/系统目录/缺失目标被过滤；4 层目录包含、5 层剪枝；resolver 异常不抛出；catalog 运行中优先且合并字段正确；宿主机扫到 63 个已安装、77 个运行中进程、catalog 131 条 |
+| 选择窗口源码全流程 | `build\app_window_test.py`（demo 后端 + QtTest 真实点击） | PASS | 默认 USB 目标仅显示 USB 应用（6 行，隐藏其他网卡 1 个）；切换以太网仅显示 `steam`（隐藏 4 个）；点击“添加应用”打开窗口（11 个 catalog、6 个运行中）；点击勾选 2 个、右侧移除 1 个、搜索 `steam` 勾选、点击“浏览文件…”追加自定义路径；点击“确定绑定”后窗口关闭且 `addApps` 收到 3 条路径 |
+| 原生文件对话框（QML） | `build\native_qml_select_test.py` + `build\native_browse_test.py` | PASS | 点击“浏览文件…”打开真实 `#32770` 原生对话框；自动填入 `C:/Windows/System32/notepad.exe` 并确认后右侧已选列表出现 `notepad`，再点取消/确认路径正确；`faulthandler` 日志 0 字节（无 `0x8001010e`） |
+| 原生对话框（旧测试） | `build\qt_full_picker_test.py` | PASS | `pickApps("split")` 打开原生对话框并关闭返回，faulthandler 日志 0 字节 |
+| 回归测试 | `build\grouping_logic_test.py`、`related_logic_test.py`、`traffic_stats_test.py`、`related_backend_test.py`、`related_split_test.py`、`qt_interact_test.py`（page 0/1）、`qt_drag_test.py`、`qt_drag_url_test.py`（block/split） | PASS | 全部退出码 0；关联折叠/展开、重置累计流量、真实鼠标拖拽与外部 URL 拖入均正常 |
+| 冻结 exe 截图 | `--demo --page 0/1/2 --screenshot`（`build\gui-dist\NetPicker.exe`） | PASS | 三页截图正常、退出码 0；分流页显示“仅显示绑定到 以太网 2（10.77.0.2）…其他网卡 1 个已隐藏”及底部提示；QML 日志无输出、崩溃日志无 fatal |
+| 冻结 exe 原生选择 + 选择窗口 | `build\frozen_ui_test.py`（外部真实鼠标/窗口自动化，demo，仅取消不确认） | PASS | 点击“添加应用”打开选择窗口（11 个种子应用、真实图标正常）；点击“浏览文件…”打开真实 `#32770` 对话框（截图 `build\frozen_ui_dialog.png`），自动选择 `chrome.exe` 后右侧显示 1 个已选、确认按钮可用（`build\frozen_ui_2_selected.png`），点击“取消”关闭且未改动规则；QML 日志增量 0、崩溃日志仅新增启动标记无 fatal |
+| 宿主机部署 + 实机只读检查 | 替换三处 exe 并重启 GUI；`build\live_gui_check.py` 打开选择窗口后取消 | PASS | 新 GUI 进程存活；实机状态 12 条分流（USB 192.168.100.100：TIM/firefox/msedge；有线 192.168.2.47：GameViewer + 8 个关联折叠为“8 关联”）+ 13 条断网 = 25 条规则已下发；当前选中“有线 192.168.2.47”时列表仅显示 GameViewer，底部提示“另有 3 个应用绑定在其他网卡，已按当前目标网卡隐藏”；选择窗口显示实时扫描合并的约 130 个本机应用（真实图标、运行中/已安装标记）；取消后规则文件未变、无新 QML/崩溃日志（`build\live_0_home.png`、`build\live_1_picker.png`） |
+
+宿主机验证后状态（2026-12-19 10:40）：驱动保持 `64F3C30C8C3EA1AF`，`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；GUI 更新为 `CA9FFC473B2E12ACD6C52556B7F7BABB8BC2D716CC9498F62B41534B13348DE1`（174,872,853 字节），同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`，好友包 `dist\NetPicker-friend-test.zip` 已重建（181,471,197 字节，SHA256 前缀 `195D9ABCBC04095E`，桌面副本已更新）；`rules.json` 12 条分流 + `blocked_apps.json` 13 条断网合并 25 条，`RuleSetV1` 头 `ruleCount=0x19(25)`，`rulesLoaded=1`；旧 exe/状态备份 `backup\host-20261219-1040\`；默认路由（USB ifIndex 25 / 以太网 ifIndex 12）、两张活动网卡、防火墙三配置启用、外网 HTTP 200 保持正常；使用说明与朋友安装指南已同步。
+
 
 ## 关键实现说明（影响可用性）
 

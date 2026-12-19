@@ -979,6 +979,139 @@ def _is_user_app(path: str) -> bool:
     return True
 
 
+_INSTALLED_SKIP_WORDS = (
+    "uninstall", "卸载", "readme", "read me", "帮助", "help", "文档", "documentation",
+    "website", "官网", "官方网站", "license", "许可", "changelog", "更新日志",
+    "release notes", "修复", "repair", "telemetry", "crash report", "问题报告",
+)
+_INSTALLED_SKIP_EXE_PREFIXES = ("unins", "uninstall", "setup", "installer", "install_", "install-",
+                                "crashreport", "crashpad", "reporter", "update.exe", "updater.exe")
+
+
+def _resolve_lnk_target(lnk_path: str) -> str:
+    if launcher is None:
+        return ""
+    try:
+        res = launcher.resolve_shortcut(Path(lnk_path))
+        if isinstance(res, (tuple, list)):
+            exe = str(res[0] or "").strip().strip('"') if res else ""
+        else:
+            exe = str(res or "").strip().strip('"')
+        return exe
+    except Exception:
+        return ""
+
+
+def _installed_roots() -> list[str]:
+    env = os.environ
+    out: list[str] = []
+    for base in (env.get("ProgramData", ""), env.get("APPDATA", "")):
+        if base:
+            out.append(os.path.join(base, r"Microsoft\Windows\Start Menu\Programs"))
+    for base in (env.get("PUBLIC", ""), env.get("USERPROFILE", "")):
+        if base:
+            out.append(os.path.join(base, "Desktop"))
+    if env.get("USERPROFILE"):
+        out.append(os.path.join(env["USERPROFILE"], r"Start Menu\Programs"))
+    seen: set[str] = set()
+    roots: list[str] = []
+    for d in out:
+        key = os.path.normcase(os.path.abspath(d))
+        if key not in seen and os.path.isdir(d):
+            seen.add(key)
+            roots.append(d)
+    return roots
+
+
+def list_installed_apps(roots: list[str] | None = None, resolve=None) -> list[dict]:
+    """Enumerate Start Menu / Desktop shortcuts and resolve them to real .exe targets."""
+    resolver = resolve or _resolve_lnk_target
+    scan_roots = _installed_roots() if roots is None else list(roots)
+    by_key: dict[str, dict] = {}
+    scanned = 0
+    for root in scan_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for folder, dirs, files in os.walk(root):
+            depth = folder[len(root):].count(os.sep)
+            if depth >= 4:
+                dirs[:] = []
+            dirs.sort(key=str.lower)
+            for fname in sorted(files, key=str.lower):
+                if not fname.lower().endswith(".lnk"):
+                    continue
+                scanned += 1
+                if scanned > 3000:
+                    break
+                stem = fname[:-4].strip()
+                low = stem.lower()
+                if any(w in low for w in _INSTALLED_SKIP_WORDS):
+                    continue
+                lnk = os.path.join(folder, fname)
+                try:
+                    exe = str(resolver(lnk) or "").strip().strip('"')
+                except Exception:
+                    continue
+                if not exe or not exe.lower().endswith(".exe"):
+                    continue
+                exe = os.path.abspath(exe)
+                if not os.path.isfile(exe) or not _is_user_app(exe):
+                    continue
+                base = os.path.basename(exe).lower()
+                if base in _SKIP_EXE_NAMES or base.startswith(_INSTALLED_SKIP_EXE_PREFIXES):
+                    continue
+                key = _norm_key(exe)
+                if key in by_key:
+                    continue
+                by_key[key] = {
+                    "path": exe,
+                    "name": stem or Path(exe).stem,
+                    "installed": True,
+                    "source": "installed",
+                }
+            if scanned > 3000:
+                break
+    apps = list(by_key.values())
+    apps.sort(key=lambda a: (str(a["name"]).lower(), str(a["path"]).lower()))
+    return apps
+
+
+def build_app_catalog(installed: list[dict] | None, running: list[dict] | None) -> list[dict]:
+    """Merge installed shortcuts with currently running apps (running first)."""
+    by_key: dict[str, dict] = {}
+    for a in installed or []:
+        path = str(a.get("path") or "")
+        if not path:
+            continue
+        by_key[_norm_key(path)] = {
+            "path": path,
+            "name": str(a.get("name") or Path(path).stem),
+            "running": False,
+            "pidCount": 0,
+            "installed": True,
+        }
+    for a in running or []:
+        path = str(a.get("path") or "")
+        if not path:
+            continue
+        key = _norm_key(path)
+        cur = by_key.get(key)
+        if cur is None:
+            by_key[key] = {
+                "path": path,
+                "name": str(a.get("name") or Path(path).stem),
+                "running": True,
+                "pidCount": int(a.get("pidCount") or 0),
+                "installed": False,
+            }
+        else:
+            cur["running"] = True
+            cur["pidCount"] = int(a.get("pidCount") or 0)
+    out = list(by_key.values())
+    out.sort(key=lambda a: (not a["running"], str(a["name"]).lower(), str(a["path"]).lower()))
+    return out
+
+
 def list_running_apps(blocked_entries: list[dict] | None = None) -> list[dict]:
     if psutil is None:
         return []

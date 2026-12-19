@@ -13,7 +13,52 @@ Item {
     readonly property var counts: st.counts || ({ split: 0, blocked: 0, effective: 0, strict: 0, compat: 0, max: 32 })
     // Groups whose related helper rows are expanded (collapsed by default).
     property var expanded: ({})
-    readonly property var splitView: Grouping.collapse(backend.splitRules || [], page.expanded)
+
+    readonly property string selectedIp: String(st.selectedIp || "")
+    readonly property string selectedNicName: String(st.selectedNic || "")
+    readonly property var allSplitRows: backend.splitRules || []
+    // Only rows bound to the currently selected target NIC are listed.
+    readonly property var visibleSplitRows: {
+        var ip = page.selectedIp
+        var src = page.allSplitRows
+        if (!ip.length) return src
+        var out = []
+        for (var i = 0; i < src.length; i++) {
+            var r = src[i]
+            if (!r) continue
+            if (String(r.target || r.ipv4 || "") === ip) out.push(r)
+        }
+        return out
+    }
+    readonly property var splitView: Grouping.collapse(page.visibleSplitRows, page.expanded)
+    readonly property int nicMains: {
+        var n = 0
+        for (var i = 0; i < page.visibleSplitRows.length; i++) {
+            if (page.visibleSplitRows[i] && !page.visibleSplitRows[i].related) n++
+        }
+        return n
+    }
+    readonly property int hiddenOtherMains: {
+        var ip = page.selectedIp
+        if (!ip.length) return 0
+        var n = 0
+        var src = page.allSplitRows
+        for (var i = 0; i < src.length; i++) {
+            var r = src[i]
+            if (r && !r.related && String(r.target || r.ipv4 || "") !== ip) n++
+        }
+        return n
+    }
+    readonly property string cardTitle: page.selectedNicName.length
+        ? "已绑定应用 · " + page.selectedNicName
+        : "已绑定应用"
+    readonly property string cardSubtitle: {
+        if (!page.selectedIp.length)
+            return "拖入 .exe / .lnk 即可绑定到目标网卡；关联进程默认收起，点「N 关联」展开"
+        var s = "仅显示绑定到 " + page.selectedNicName + "（" + page.selectedIp + "）的应用"
+        if (page.hiddenOtherMains > 0) s += " · 其他网卡 " + page.hiddenOtherMains + " 个已隐藏"
+        return s
+    }
     readonly property var sel: {
         var list = backend.adapters || []
         for (var i = 0; i < list.length; i++) {
@@ -101,8 +146,8 @@ Item {
                 NpCard {
                     id: rulesCard
                     anchors.fill: parent
-                    title: "已绑定应用"
-                    subtitle: "拖入 .exe / .lnk 即可绑定到目标网卡；关联进程默认收起，点「N 关联」展开"
+                    title: page.cardTitle
+                    subtitle: page.cardSubtitle
                     icon: "\uE8AB"
                     iconColor: Theme.accent
 
@@ -322,13 +367,55 @@ Item {
                         }
                     }
 
+                    Rectangle {
+                        objectName: "npHiddenNotice"
+                        visible: page.hiddenOtherMains > 0 && page.splitView.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: 30
+                        radius: 8
+                        color: Theme.rgba(Theme.accent, 0.07)
+                        border.width: 1
+                        border.color: Theme.rgba(Theme.accent, 0.22)
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 6
+                            Text {
+                                text: "\uE946"
+                                font.family: Theme.iconFont
+                                font.pixelSize: 11
+                                color: Theme.accentHi
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "另有 " + page.hiddenOtherMains
+                                      + " 个应用绑定在其他网卡，已按当前目标网卡隐藏；切换右侧目标网卡即可查看。"
+                                color: Theme.dim
+                                font.family: Theme.font
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+
                     EmptyState {
                         visible: rulesList.count === 0
                         Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
                         Layout.fillWidth: true
                         glyph: "\uE8AB"
-                        title: "还没有绑定任何应用"
-                        hint: "先在右侧选择目标网卡，然后把应用拖到这里或点击右上角「添加应用」。绑定时会自动把同目录的更新器、辅助程序等关联进程一并绑定；所有流量强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
+                        title: page.selectedIp.length
+                               ? ("「" + page.selectedNicName + "」还没有绑定应用")
+                               : "还没有绑定任何应用"
+                        hint: page.selectedIp.length
+                              ? ("当前目标网卡为 " + page.selectedNicName + "（" + page.selectedIp
+                                 + "）。把应用拖到这里或点右上角「添加应用」即可绑定；"
+                                 + (page.hiddenOtherMains > 0
+                                    ? "绑定在其他网卡的 " + page.hiddenOtherMains
+                                      + " 个应用已隐藏，切换右侧目标网卡即可查看。"
+                                    : "绑定到其他网卡的应用不会显示在这里。"))
+                              : "先在右侧选择目标网卡，然后把应用拖到这里或点击右上角「添加应用」。绑定时会自动把同目录的更新器、辅助程序等关联进程一并绑定；所有流量强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
                     }
                 }
 

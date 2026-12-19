@@ -336,11 +336,12 @@ ApplicationWindow {
                             onClicked: backend.toggleActive()
                         }
                         NpButton {
+                            objectName: "npAddAppButton"
                             visible: appWindow.pageIndex === 0
                             variant: "primary"
                             glyph: "\uE710"
                             text: "添加应用"
-                            onClicked: backend.pickApps("split")
+                            onClicked: appPicker.openPicker()
                         }
                         NpButton {
                             visible: appWindow.pageIndex === 1
@@ -371,6 +372,10 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    AppPicker {
+        id: appPicker
     }
 
     // ------------------------------------------------------------------

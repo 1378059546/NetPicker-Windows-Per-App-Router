@@ -276,6 +276,25 @@ Rule {
 > `build\friend_pkg\NetPicker`。测试：`build\grouping_logic_test.py`、`build\traffic_stats_test.py`、
 > `build\qt_interact_test.py`（真实鼠标点击展开/收起/重置）PASS；冻结 exe `--demo --page 0/1 --screenshot`
 > 截图正常且无 QML 日志。
+>
+> 进度（2026-12-19，应用选择窗口 + 原生文件对话框 + 按目标网卡过滤）：`netpicker_core` 新增
+> `list_installed_apps`（只读扫描开始菜单/桌面 `.lnk`，经 `launcher.resolve_shortcut` 解析真实 exe，
+> 过滤卸载/帮助/更新器/系统目标并按路径去重）与 `build_app_catalog`（已安装 + 运行中合并，运行中优先）；
+> `netpicker_qt` 新增 `appCatalog` / `refreshCatalog` / `browseApps`，`refreshCatalog` 启动后与打开选择窗口时
+> 后台刷新缓存；`QFileDialog` 恢复 Windows 系统原生对话框（移除 `DontUseNativeDialog`），并把图标提取从
+> `QFileIconProvider.pixmap()` 改为 `SHGetFileInfoW` + `QImage.fromHICON`（根因修复历史
+> `0x8001010e` 首次机会 COM 异常日志，原生对话框全流程 faulthandler 0 字节）；新增
+> `qml/components/AppPicker.qml` 模态选择窗口（左侧搜索/全部/运行中/已安装筛选与多选、右侧已选列表、
+> 目标网卡显示、“浏览文件…”系统原生对话框、“确定绑定”提交 `addApps` 并关闭），`Main.qml` 分流页
+> “添加应用”接入该窗口，断网页“手动选择”继续走原生对话框；`SplitPage.qml` 只显示绑定到当前所选目标
+> 网卡的规则（先按 `selectedIp` 过滤再 `Grouping.collapse`），副标题/底部提示条/空状态显示隐藏的其他网卡
+> 应用数量，切换网卡不会改动已有绑定。冻结 exe SHA256 前缀 `CA9FFC473B2E12AC`（174,872,853 字节），
+> 同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`，好友包重建（SHA256 前缀
+> `195D9ABCBC04095E`）。测试：`build\catalog_test.py`、`build\app_window_test.py`、
+> `build\native_qml_select_test.py`、`build\native_browse_test.py`、`build\qt_full_picker_test.py`、
+> `build\frozen_ui_test.py`（冻结 exe 选择窗口 + 原生对话框自动选文件后取消）、`build\live_gui_check.py`
+> （实机只读打开选择窗口并取消）及全部既有回归 PASS；详情见 `docs/wfp-compat-matrix.md` 的
+> “应用选择窗口 + 系统原生文件对话框 + 按目标网卡过滤（2026-12-19）”。
 
 ---
 

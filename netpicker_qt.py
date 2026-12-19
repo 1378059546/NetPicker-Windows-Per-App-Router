@@ -7,6 +7,7 @@ Qt objects are never touched off the main thread.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import queue
@@ -15,14 +16,51 @@ import threading
 import time
 import traceback
 from collections import deque
+from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QFileInfo, QObject, Property, QSize, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QFileDialog, QFileIconProvider
+from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QFileDialog
 
 import netpicker_core as core
 import rulectl  # type: ignore
+
+
+class _SHFILEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("hIcon", wintypes.HICON),
+        ("iIcon", ctypes.c_int),
+        ("dwAttributes", wintypes.DWORD),
+        ("szDisplayName", wintypes.WCHAR * 260),
+        ("szTypeName", wintypes.WCHAR * 80),
+    ]
+
+
+_SHELL_ICON_API = None
+
+
+def _shell_icon_api():
+    """SHGetFileInfoW wrapper.
+
+    Qt's QFileIconProvider.pixmap() leaves the shell in a state where the native
+    Windows file dialog raises first-chance COM RPC_E_WRONG_THREAD (0x8001010e)
+    exceptions.  Extracting the HICON directly and converting it with
+    QImage.fromHICON keeps the system dialog clean.
+    """
+    global _SHELL_ICON_API
+    if _SHELL_ICON_API is None:
+        shell32 = ctypes.windll.shell32
+        user32 = ctypes.windll.user32
+        shell32.SHGetFileInfoW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(_SHFILEINFOW),
+            wintypes.UINT, wintypes.UINT,
+        ]
+        shell32.SHGetFileInfoW.restype = ctypes.c_size_t
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+        _SHELL_ICON_API = (shell32, user32)
+    return _SHELL_ICON_API
 
 
 def _urls_to_paths(paths) -> list[str]:
@@ -44,6 +82,7 @@ class NetPickerBackend(QObject):
     stateChanged = Signal()
     splitRulesChanged = Signal()
     runningAppsChanged = Signal()
+    appCatalogChanged = Signal()
     blockedAppsChanged = Signal()
     adaptersChanged = Signal()
     connectionsChanged = Signal()
@@ -70,9 +109,11 @@ class NetPickerBackend(QObject):
         self._adapters: list[dict] = []
         self._selected_ip = ""
         self._running_apps: list[dict] = []
+        self._installed_apps: list[dict] = []
         self._blocked_apps: list[dict] = []
         self._connections: list[dict] = []
         self._chart_app = ""
+        self._app_catalog: list[dict] = []
         self._nic_rates: dict = {}
         self._nic_hist: dict = {}
         self._app_hist: dict = {}
@@ -98,7 +139,7 @@ class NetPickerBackend(QObject):
         self._monitor_busy = False
         self._monitor_ts = 0.0
         self._inventory_busy = False
-        self._icon_provider = QFileIconProvider()
+        self._catalog_busy = False
         self._icon_cache: dict = {}
         self._tray = None
         self._tray_ok = False
@@ -141,6 +182,7 @@ class NetPickerBackend(QObject):
 
         threading.Thread(target=self._watchdog_loop, name="np-qt-watchdog", daemon=True).start()
         QTimer.singleShot(150, self.start)
+        QTimer.singleShot(900, self.refreshCatalog)
         if self._start_minimized and self._tray_ok:
             QTimer.singleShot(900, lambda: self.hideWindowRequested.emit())
 
@@ -248,6 +290,10 @@ class NetPickerBackend(QObject):
     def runningApps(self):
         return self._running_apps
 
+    @Property("QVariantList", notify=appCatalogChanged)
+    def appCatalog(self):
+        return self._app_catalog
+
     @Property("QVariantList", notify=blockedAppsChanged)
     def blockedApps(self):
         return self._blocked_apps
@@ -349,9 +395,15 @@ class NetPickerBackend(QObject):
                     running, blocked = payload
                     self._running_apps = running
                     self._blocked_apps = blocked
+                    self._app_catalog = core.build_app_catalog(self._installed_apps, self._running_apps)
                     self.runningAppsChanged.emit()
+                    self.appCatalogChanged.emit()
                     self.blockedAppsChanged.emit()
                     self.stateChanged.emit()
+                elif kind == "catalog":
+                    self._installed_apps = payload
+                    self._app_catalog = core.build_app_catalog(self._installed_apps, self._running_apps)
+                    self.appCatalogChanged.emit()
                 elif kind == "adapters":
                     self._adapters = payload
                     if not self._selected_ip or not any(a.get("ip") == self._selected_ip for a in self._adapters):
@@ -595,7 +647,7 @@ class NetPickerBackend(QObject):
 
     @Slot()
     def refreshInventory(self) -> None:
-        if self._inventory_busy:
+        if self._demo or self._inventory_busy:
             return
         self._inventory_busy = True
 
@@ -609,6 +661,21 @@ class NetPickerBackend(QObject):
                 self._log_error("refresh_inventory", e)
             finally:
                 self._inventory_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot()
+    def refreshCatalog(self) -> None:
+        if self._demo or self._catalog_busy:
+            return
+        self._catalog_busy = True
+
+        def work():
+            try:
+                self._post("catalog", core.list_installed_apps())
+            except Exception as e:
+                self._log_error("refresh_catalog", e)
+            finally:
+                self._catalog_busy = False
         threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------------
@@ -1091,16 +1158,15 @@ class NetPickerBackend(QObject):
         if cached and cached[0] == mtime:
             return cached[1]
         try:
-            icon = self._icon_provider.icon(QFileInfo(path))
-            pix = icon.pixmap(QSize(64, 64))
-            if pix.isNull():
-                return ""
             outdir = os.path.join(rulectl.STATE_DIR, "icons")
-            os.makedirs(outdir, exist_ok=True)
             fname = hashlib.sha1(f"{key}|{mtime}".encode("utf-8", "ignore")).hexdigest()[:20] + ".png"
             out = os.path.join(outdir, fname)
             if not os.path.exists(out):
-                if not pix.save(out, "PNG"):
+                os.makedirs(outdir, exist_ok=True)
+                img = self._load_app_icon(path)
+                if img is None:
+                    return ""
+                if not img.save(out, "PNG"):
                     return ""
             url = QUrl.fromLocalFile(out).toString()
             self._icon_cache[key] = (mtime, url)
@@ -1108,6 +1174,23 @@ class NetPickerBackend(QObject):
         except Exception as e:
             self._log_error("icon_url", e)
             return ""
+
+    def _load_app_icon(self, path: str) -> QImage | None:
+        try:
+            shell32, user32 = _shell_icon_api()
+            info = _SHFILEINFOW()
+            got = shell32.SHGetFileInfoW(
+                os.path.normpath(path), 0, ctypes.byref(info), ctypes.sizeof(info), 0x100
+            )
+            if not got or not info.hIcon:
+                return None
+            try:
+                img = QImage.fromHICON(info.hIcon)
+            finally:
+                user32.DestroyIcon(info.hIcon)
+            return None if img.isNull() else img
+        except Exception:
+            return None
 
     def _sample_nics(self) -> None:
         if core.psutil is None:
@@ -1322,26 +1405,46 @@ class NetPickerBackend(QObject):
     def attachWindow(self, window) -> None:
         self._window = window
 
+    def _pick_files_native(self, title: str) -> list[str]:
+        """Open the system file picker (Explorer/native Windows dialog).
+
+        NETPICKER_NON_NATIVE_DIALOG=1 keeps the Qt fallback for automated tests.
+        """
+        opts = QFileDialog.Option(0)
+        if str(os.environ.get("NETPICKER_NON_NATIVE_DIALOG", "")).strip() in ("1", "true", "True"):
+            opts = QFileDialog.Option.DontUseNativeDialog
+        files, _ = QFileDialog.getOpenFileNames(
+            None,
+            title,
+            "",
+            "应用程序 (*.exe *.lnk);;所有文件 (*.*)",
+            options=opts,
+        )
+        return [str(f) for f in (files or []) if str(f).strip()]
+
     @Slot(str)
     def pickApps(self, mode: str = "split") -> None:
         try:
-            files, _ = QFileDialog.getOpenFileNames(
-                None,
-                "选择要断网的应用" if mode == "block" else "选择要绑定网卡的应用",
-                "",
-                "应用程序 (*.exe *.lnk);;所有文件 (*.*)",
-                options=QFileDialog.Option.DontUseNativeDialog,
-            )
+            files = self._pick_files_native(
+                "选择要断网的应用" if mode == "block" else "选择要绑定网卡的应用")
         except Exception as e:
             self._log_error("pick_apps", e)
             return
-        files = [str(f) for f in (files or []) if str(f).strip()]
         if not files:
             return
         if mode == "block":
             self.blockApps(files)
         else:
             self.addApps(files)
+
+    @Slot(result="QVariantList")
+    def browseApps(self):
+        """Native file picker that only returns paths (used by the picker dialog)."""
+        try:
+            return self._pick_files_native("选择要绑定网卡的应用")
+        except Exception as e:
+            self._log_error("browse_apps", e)
+            return []
 
     @Slot()
     def refreshStatus(self) -> None:
@@ -1425,6 +1528,10 @@ class NetPickerBackend(QObject):
              "iface": None, "ifaceName": "以太网 2", "ifLuid": luid, "ipv4": "10.77.0.2",
              "ipv6": None, "proto": "tcp", "mode": "strict", "enabled": 1,
              "cutoff": 0, "cutoff_v4": 0, "cutoff_v6": 0},
+            {"app": r"D:\Apps\Steam\steam.exe", "target": "192.168.2.47",
+             "iface": None, "ifaceName": "以太网", "ifLuid": 1689399690000001, "ipv4": "192.168.2.47",
+             "ipv6": None, "proto": "both", "mode": "strict", "enabled": 1,
+             "cutoff": 0, "cutoff_v4": 0, "cutoff_v6": 0},
         ]
         self._blocked = [
             {"app": r"D:\Apps\Thunder\Thunder.exe", "name": "Thunder"},
@@ -1441,6 +1548,19 @@ class NetPickerBackend(QObject):
             {"path": r"D:\Games\GameViewer\GameViewer.exe", "name": "GameViewer", "running": True, "pidCount": 1},
             {"path": r"D:\Apps\Steam\steam.exe", "name": "steam", "running": True, "pidCount": 1},
             {"path": r"D:\Apps\PotPlayer\PotPlayerMini64.exe", "name": "PotPlayerMini64", "running": True, "pidCount": 1},
+        ]
+        self._installed_apps = [
+            {"path": r"C:\Program Files\Google\Chrome\Application\chrome.exe", "name": "Google Chrome"},
+            {"path": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "name": "Microsoft Edge"},
+            {"path": r"C:\Program Files\Tencent\WeChat\WeChat.exe", "name": "微信"},
+            {"path": r"D:\Games\GameViewer\GameViewer.exe", "name": "GameViewer"},
+            {"path": r"D:\Apps\Steam\steam.exe", "name": "Steam"},
+            {"path": r"D:\Apps\PotPlayer\PotPlayerMini64.exe", "name": "PotPlayer 64 bit"},
+            {"path": r"C:\Program Files\Mozilla Firefox\firefox.exe", "name": "Firefox"},
+            {"path": r"C:\Users\Administrator\AppData\Local\Programs\Microsoft VS Code\Code.exe", "name": "Visual Studio Code"},
+            {"path": r"C:\Program Files\DingTalk\DingTalk.exe", "name": "钉钉"},
+            {"path": r"C:\Program Files\Spotify\Spotify.exe", "name": "Spotify"},
+            {"path": r"C:\Program Files\Telegram Desktop\Telegram.exe", "name": "Telegram"},
         ]
         self._blocked_apps = [
             {"path": r"D:\Apps\Thunder\Thunder.exe", "name": "Thunder", "running": True, "pidCount": 1,
@@ -1478,6 +1598,7 @@ class NetPickerBackend(QObject):
             r"D:\Games\GameViewer\GameViewer.exe": {"up": 1240000.0, "down": 420000.0},
         }
         self._chart_app = ""
+        self._app_catalog = core.build_app_catalog(self._installed_apps, self._running_apps)
 
 
 def create_backend() -> NetPickerBackend:
