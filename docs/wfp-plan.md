@@ -308,6 +308,20 @@ Rule {
 > `build\frozen_ui_test.py`（新按钮位置 + 原生选文件 + 取消）、`build\live_gui_check.py` 与
 > `build\live_edge_rate_check.py`（实机 msedge 行显示 13.2 KB/s ↑ / 785.2 KB/s ↓）；宿主机 `RuleSetV1`
 > `ruleCount=0x20(32)`；详见 `docs/wfp-compat-matrix.md` 的“Edge 实时速率修复 + ‘添加应用’移至列表上方 + 空网卡状态整理（2026-12-19）”。
+>
+> 进度（2026-12-19，软件多语言配置）：新增 `netpicker_i18n.py`（简体中文源串 → English / 日本語词典，
+> 占位符替换、缺失回退中文）；`netpicker_qt` 新增 `languageChanged` 信号、`language` / `languages` 属性、
+> `i18n(text, lang)` 与 `setLanguage(code)` 槽，非 demo 时把 `language` 持久化到 `settings.json` 并更新
+> 托盘语言、重算本地化状态与规则视图；`TrayIcon` 支持运行时 `set_language`（托盘提示 + 右键菜单）；
+> 原生文件对话框标题/过滤文案与后端状态/提示/错误全部接入翻译；`netpicker_main.py` 单实例查找改为匹配
+> `NetPicker` 前缀以兼容本地化窗口标题。全部 QML 页面/组件（Main、SplitPage、BlockPage、SettingsPage、
+> AppPicker、NpSelect、SparkChart）改为 `tr()/trf()` 响应式翻译；SettingsPage 新增“界面语言”卡片
+> （简体中文 / English / 日本語）即时切换。测试：`build\i18n_test.py`（中文/英文/日文即时切换、选择窗口、
+> 持久化、无 QML 警告）、`build\frozen_i18n_test.py`（冻结 exe 设置页真实鼠标切换三语言成功并截图）、
+> `build\frozen_ui_test.py` 与全部既有回归 PASS。冻结 exe SHA256 前缀 `B931363D82B8FE3A`（174,895,381 字节），
+> 同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；好友包重建（SHA256 前缀
+> `BC4B083BA1DC51C3`）；README 三语言文档与使用说明同步补充界面语言说明。详情见
+> `docs/wfp-compat-matrix.md` 的“软件多语言配置（简体中文 / English / 日本語，2026-12-19）”。
 
 ---
 

@@ -15,6 +15,16 @@ Item {
     readonly property var blockedView: Grouping.collapse(backend.blockedApps || [], page.expanded)
     property string query: ""
 
+    function tr(s) {
+        return backend ? backend.i18n(s, backend.language) : s
+    }
+    function trf(s) {
+        var r = tr(s)
+        for (var i = 1; i < arguments.length; i++)
+            r = r.replace("{" + i + "}", String(arguments[i]))
+        return r
+    }
+
     readonly property var runningFiltered: {
         var q = query.trim().toLowerCase()
         var src = backend.runningApps || []
@@ -65,7 +75,7 @@ Item {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: "把左侧应用拖到右侧，立即切断它及关联进程（更新器、辅助程序、WinGet 组件等）的全部联网并中止既有连接；拖回即可恢复。也可从资源管理器拖入 .exe/.lnk。"
+                    text: tr("把左侧应用拖到右侧，立即切断它及关联进程（更新器、辅助程序、WinGet 组件等）的全部联网并中止既有连接；拖回即可恢复。也可从资源管理器拖入 .exe/.lnk。")
                     color: Theme.dim
                     font.family: Theme.font
                     font.pixelSize: 12
@@ -90,8 +100,8 @@ Item {
                 NpCard {
                     id: leftCard
                     anchors.fill: parent
-                    title: "本机应用"
-                    subtitle: "运行中的桌面应用，拖到右侧即可断网"
+                    title: tr("本机应用")
+                    subtitle: tr("运行中的桌面应用，拖到右侧即可断网")
                     icon: "\uE71D"
                     iconColor: Theme.accent
 
@@ -101,12 +111,12 @@ Item {
                         NpTextField {
                             Layout.fillWidth: true
                             prefixGlyph: "\uE721"
-                            placeholderText: "搜索应用名称或路径…"
+                            placeholderText: tr("搜索应用名称或路径…")
                             text: page.query
                             onTextChanged: page.query = text
                         }
                         NpButton {
-                            text: "手动选择"
+                            text: tr("手动选择")
                             glyph: "\uE8E5"
                             onClicked: backend.pickApps("block")
                         }
@@ -186,7 +196,7 @@ Item {
                                 }
                                 Text {
                                     visible: modelData.pidCount > 1
-                                    text: modelData.pidCount + " 进程"
+                                    text: trf("{1} 进程", modelData.pidCount)
                                     color: Theme.muted
                                     font.family: Theme.font
                                     font.pixelSize: 11
@@ -194,7 +204,7 @@ Item {
                                 NpButton {
                                     variant: "ghost"
                                     glyph: "\uE72E"
-                                    text: "断网"
+                                    text: tr("断网")
                                     fontSize: 12
                                     implicitHeight: 30
                                     onClicked: backend.blockApp(modelData.path)
@@ -208,8 +218,8 @@ Item {
                         Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
                         Layout.fillWidth: true
                         glyph: "\uE71D"
-                        title: page.query.length ? "没有匹配的应用" : "未检测到运行中的桌面应用"
-                        hint: page.query.length ? "换个关键词试试。" : "点击右上方「手动选择」可以从任意位置选择 .exe 或快捷方式加入断网列表。"
+                        title: page.query.length ? tr("没有匹配的应用") : tr("未检测到运行中的桌面应用")
+                        hint: page.query.length ? tr("换个关键词试试。") : tr("点击「手动选择」可以从任意位置选择 .exe 或快捷方式加入断网列表。")
                     }
                 }
 
@@ -235,7 +245,7 @@ Item {
                         border.color: Theme.rgba(Theme.green, 0.55)
                         Text {
                             anchors.centerIn: parent
-                            text: "松开即可恢复联网"
+                            text: tr("松开即可恢复联网")
                             color: Theme.green
                             font.family: Theme.font
                             font.pixelSize: 14
@@ -264,8 +274,8 @@ Item {
                 NpCard {
                     id: rightCard
                     anchors.fill: parent
-                    title: "已断网应用"
-                    subtitle: "默认收起关联进程，点「N 关联」展开；拖回左侧即可恢复"
+                    title: tr("已断网应用")
+                    subtitle: tr("默认收起关联进程，点「N 关联」展开；拖回左侧即可恢复")
                     icon: "\uE72E"
                     iconColor: Theme.red
 
@@ -273,8 +283,9 @@ Item {
                         Layout.fillWidth: true
                         spacing: 8
                         Chip {
-                            text: page.counts.blocked + " 个应用已断网"
-                                  + ((page.counts.blockedRelated || 0) > 0 ? "（含 " + page.counts.blockedRelated + " 个关联）" : "")
+                            text: trf("{1} 个应用已断网", page.counts.blocked)
+                                  + ((page.counts.blockedRelated || 0) > 0
+                                     ? trf("（含 {1} 个关联）", page.counts.blockedRelated) : "")
                             tone: (backend.blockedApps || []).length > 0 ? Theme.red : Theme.muted
                         }
                         Item { Layout.fillWidth: true }
@@ -282,7 +293,7 @@ Item {
                             visible: (backend.blockedApps || []).length > 0
                             variant: "ghost"
                             glyph: "\uE73E"
-                            text: "全部恢复"
+                            text: tr("全部恢复")
                             fontSize: 12
                             implicitHeight: 30
                             onClicked: backend.unblockAll()
@@ -378,7 +389,7 @@ Item {
                                             border.color: Theme.rgba(Theme.accent, 0.3)
                                             Text {
                                                 anchors.centerIn: parent
-                                                text: "关联"
+                                                text: tr("关联")
                                                 color: Theme.accentHi
                                                 font.family: Theme.font
                                                 font.pixelSize: 10
@@ -392,7 +403,7 @@ Item {
                                             color: modelData.running ? Theme.rgba(Theme.amber, 0.15) : Theme.rgba(Theme.muted, 0.14)
                                             Text {
                                                 anchors.centerIn: parent
-                                                text: modelData.running ? "运行中" : "未运行"
+                                                text: modelData.running ? tr("运行中") : tr("未运行")
                                                 color: modelData.running ? Theme.amber : Theme.muted
                                                 font.family: Theme.font
                                                 font.pixelSize: 10
@@ -405,7 +416,7 @@ Item {
                                         Text {
                                             Layout.fillWidth: true
                                             text: modelData.related
-                                                  ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.path)
+                                                  ? trf("随 {1} 加入 · {2}", modelData.groupName || tr("主程序"), modelData.path)
                                                   : modelData.path
                                             color: Theme.muted
                                             font.family: Theme.font
@@ -428,7 +439,7 @@ Item {
                                                 anchors.centerIn: parent
                                                 spacing: 2
                                                 Text {
-                                                    text: modelData.relatedCount + " 关联"
+                                                    text: trf("{1} 关联", modelData.relatedCount)
                                                     color: Theme.accentHi
                                                     font.family: Theme.font
                                                     font.pixelSize: 10
@@ -449,15 +460,15 @@ Item {
                                             ToolTip.visible: blockExpandHover.hovered
                                             ToolTip.delay: 350
                                             ToolTip.text: modelData.expanded
-                                                          ? "收起关联程序"
-                                                          : ("查看全部 " + modelData.relatedCount + " 个关联程序")
+                                                          ? tr("收起关联程序")
+                                                          : trf("查看全部 {1} 个关联程序", modelData.relatedCount)
                                         }
                                     }
                                 }
                                 NpButton {
                                     variant: "ghost"
                                     glyph: "\uE72C"
-                                    text: "恢复"
+                                    text: tr("恢复")
                                     fontSize: 12
                                     implicitHeight: 30
                                     onClicked: backend.unblockApp(modelData.path)
@@ -471,8 +482,8 @@ Item {
                         Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
                         Layout.fillWidth: true
                         glyph: "\uE72E"
-                        title: "断网列表为空"
-                        hint: "把左侧应用拖到这里，或把 .exe / .lnk 文件直接拖进本区域，即可立即切断该应用及其关联进程的网络。"
+                        title: tr("断网列表为空")
+                        hint: tr("把左侧应用拖到这里，或把 .exe / .lnk 文件直接拖进本区域，即可立即切断该应用及其关联进程的网络。")
                     }
                 }
 
@@ -502,7 +513,7 @@ Item {
                         border.color: Theme.rgba(Theme.red, 0.6)
                         Text {
                             anchors.centerIn: parent
-                            text: "松开即可切断联网"
+                            text: tr("松开即可切断联网")
                             color: Theme.red
                             font.family: Theme.font
                             font.pixelSize: 14

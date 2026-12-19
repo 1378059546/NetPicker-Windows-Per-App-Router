@@ -22,11 +22,21 @@ Popup {
     property string query: ""
     property string mode: "all"   // all | running | installed
 
+    function tr(s) {
+        return backend ? backend.i18n(s, backend.language) : s
+    }
+    function trf(s) {
+        var r = tr(s)
+        for (var i = 1; i < arguments.length; i++)
+            r = r.replace("{" + i + "}", String(arguments[i]))
+        return r
+    }
+
     readonly property var st: backend.state
     readonly property string targetIp: String(st.selectedIp || "")
     readonly property string targetName: {
         var n = String(st.selectedNic || "")
-        return n.length ? n : "未选择网卡"
+        return n.length ? n : tr("未选择网卡")
     }
     readonly property var catalog: backend.appCatalog || []
     readonly property var filtered: {
@@ -147,7 +157,7 @@ Popup {
                 Layout.fillWidth: true
                 spacing: 1
                 Text {
-                    text: "添加应用"
+                    text: tr("添加应用")
                     color: Theme.text
                     font.family: Theme.font
                     font.pixelSize: 17
@@ -155,7 +165,7 @@ Popup {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: "勾选要绑定到目标网卡的应用，可多选；确认后立即应用并回到「应用分流」"
+                    text: tr("勾选要绑定到目标网卡的应用，可多选；确认后立即应用并回到「应用分流」")
                     color: Theme.dim
                     font.family: Theme.font
                     font.pixelSize: 11
@@ -180,7 +190,7 @@ Popup {
                         color: Theme.cyan
                     }
                     Text {
-                        text: "目标网卡：" + root.targetName
+                        text: tr("目标网卡：") + root.targetName
                               + (root.targetIp.length ? " · " + root.targetIp : "")
                         color: Theme.dim
                         font.family: Theme.font
@@ -226,14 +236,14 @@ Popup {
                             objectName: "appPickerSearch"
                             Layout.fillWidth: true
                             prefixGlyph: "\uE721"
-                            placeholderText: "搜索应用名称或路径…"
+                            placeholderText: tr("搜索应用名称或路径…")
                             text: root.query
                             onTextChanged: root.query = text
                         }
                         NpButton {
                             objectName: "appPickerModeAll"
                             variant: root.mode === "all" ? "primary" : "ghost"
-                            text: "全部"
+                            text: tr("全部")
                             fontSize: 11
                             implicitHeight: 30
                             onClicked: root.mode = "all"
@@ -241,7 +251,7 @@ Popup {
                         NpButton {
                             objectName: "appPickerModeRunning"
                             variant: root.mode === "running" ? "primary" : "ghost"
-                            text: "运行中"
+                            text: tr("运行中")
                             fontSize: 11
                             implicitHeight: 30
                             onClicked: root.mode = "running"
@@ -249,7 +259,7 @@ Popup {
                         NpButton {
                             objectName: "appPickerModeInstalled"
                             variant: root.mode === "installed" ? "primary" : "ghost"
-                            text: "已安装"
+                            text: tr("已安装")
                             fontSize: 11
                             implicitHeight: 30
                             onClicked: root.mode = "installed"
@@ -260,16 +270,17 @@ Popup {
                         Layout.fillWidth: true
                         spacing: 6
                         Text {
-                            text: root.mode === "running" ? "运行中的应用"
-                                  : root.mode === "installed" ? "已安装的应用" : "本机应用"
+                            text: root.mode === "running" ? tr("运行中的应用")
+                                  : root.mode === "installed" ? tr("已安装的应用") : tr("本机应用")
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 11
                         }
                         Text {
                             Layout.fillWidth: true
-                            text: root.filtered.length + " 个"
-                                  + (root.selected.length ? " · 已选 " + root.selected.length : "")
+                            text: root.selected.length
+                                  ? trf("{1} 个 · 已选 {2}", root.filtered.length, root.selected.length)
+                                  : trf("{1} 个", root.filtered.length)
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 11
@@ -354,7 +365,7 @@ Popup {
                                             color: Theme.rgba(Theme.green, 0.14)
                                             Text {
                                                 anchors.centerIn: parent
-                                                text: "运行中"
+                                                text: tr("运行中")
                                                 color: Theme.green
                                                 font.family: Theme.font
                                                 font.pixelSize: 10
@@ -368,7 +379,7 @@ Popup {
                                             color: Theme.rgba(Theme.muted, 0.14)
                                             Text {
                                                 anchors.centerIn: parent
-                                                text: "已安装"
+                                                text: tr("已安装")
                                                 color: Theme.dim
                                                 font.family: Theme.font
                                                 font.pixelSize: 10
@@ -399,10 +410,10 @@ Popup {
                             anchors.centerIn: parent
                             width: parent.width - 30
                             glyph: "\uE721"
-                            title: root.catalog.length === 0 ? "尚未加载到应用" : "没有匹配的应用"
+                            title: root.catalog.length === 0 ? tr("尚未加载到应用") : tr("没有匹配的应用")
                             hint: root.catalog.length === 0
-                                  ? "已安装应用正在扫描，或点击左下角「浏览文件…」从系统窗口手动选择 .exe / .lnk。"
-                                  : "换个关键词或切换上方筛选；也可以点击左下角「浏览文件…」手动添加。"
+                                  ? tr("已安装应用正在扫描，或点击左下角「浏览文件…」从系统窗口手动选择 .exe / .lnk。")
+                                  : tr("换个关键词或切换上方筛选；也可以点击左下角「浏览文件…」手动添加。")
                         }
                     }
                 }
@@ -426,7 +437,7 @@ Popup {
                         Layout.fillWidth: true
                         spacing: 6
                         Text {
-                            text: "已选应用"
+                            text: tr("已选应用")
                             color: Theme.text
                             font.family: Theme.font
                             font.pixelSize: 13
@@ -434,7 +445,7 @@ Popup {
                         }
                         Item { Layout.fillWidth: true }
                         Text {
-                            text: root.selected.length + " 个"
+                            text: trf("{1} 个", root.selected.length)
                             color: root.selected.length ? Theme.accentHi : Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 11
@@ -507,7 +518,8 @@ Popup {
                             anchors.centerIn: parent
                             width: parent.width - 20
                             horizontalAlignment: Text.AlignHCenter
-                            text: "还没有选择应用\n在左侧点击应用即可勾选，可多选"
+                            wrapMode: Text.WordWrap
+                            text: tr("还没有选择应用\n在左侧点击应用即可勾选，可多选")
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 11
@@ -526,7 +538,7 @@ Popup {
             NpButton {
                 objectName: "appPickerBrowse"
                 glyph: "\uE8E5"
-                text: "浏览文件…"
+                text: tr("浏览文件…")
                 fontSize: 12
                 onClicked: {
                     var paths = backend.browseApps()
@@ -534,16 +546,16 @@ Popup {
                 }
                 ToolTip.visible: hovered
                 ToolTip.delay: 400
-                ToolTip.text: "打开 Windows 系统文件选择窗口，手动添加任意 .exe / .lnk"
+                ToolTip.text: tr("打开 Windows 系统文件选择窗口，手动添加任意 .exe / .lnk")
             }
 
             Text {
                 Layout.fillWidth: true
                 text: root.targetIp.length === 0
-                      ? "未检测到可用网卡，无法绑定"
+                      ? tr("未检测到可用网卡，无法绑定")
                       : (root.selected.length
-                         ? "将绑定 " + root.selected.length + " 个应用（自动含关联进程）到 " + root.targetName
-                         : "勾选左侧应用，或使用「浏览文件…」从系统窗口添加")
+                         ? trf("将绑定 {1} 个应用（自动含关联进程）到 {2}", root.selected.length, root.targetName)
+                         : tr("勾选左侧应用，或使用「浏览文件…」从系统窗口添加"))
                 color: root.targetIp.length === 0 ? Theme.amber : Theme.muted
                 font.family: Theme.font
                 font.pixelSize: 11
@@ -552,7 +564,7 @@ Popup {
 
             NpButton {
                 objectName: "appPickerCancel"
-                text: "取消"
+                text: tr("取消")
                 onClicked: root.close()
             }
             NpButton {
@@ -560,8 +572,8 @@ Popup {
                 variant: "primary"
                 glyph: "\uE73E"
                 text: root.selected.length
-                      ? "确定绑定（" + root.selected.length + "）"
-                      : "确定绑定"
+                      ? trf("确定绑定（{1}）", root.selected.length)
+                      : tr("确定绑定")
                 enabled: root.selected.length > 0 && root.targetIp.length > 0
                 onClicked: root.bindSelected()
             }

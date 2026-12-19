@@ -51,14 +51,24 @@ Item {
         }
         return n
     }
+    function tr(s) {
+        return backend ? backend.i18n(s, backend.language) : s
+    }
+    function trf(s) {
+        var r = tr(s)
+        for (var i = 1; i < arguments.length; i++)
+            r = r.replace("{" + i + "}", String(arguments[i]))
+        return r
+    }
+
     readonly property string cardTitle: page.selectedNicName.length
-        ? "已绑定应用 · " + page.selectedNicName
-        : "已绑定应用"
+        ? trf("已绑定应用 · {1}", page.selectedNicName)
+        : tr("已绑定应用")
     readonly property string cardSubtitle: {
         if (!page.selectedIp.length)
-            return "拖入 .exe / .lnk 即可绑定到目标网卡；关联进程默认收起，点「N 关联」展开"
-        var s = "仅显示绑定到 " + page.selectedNicName + "（" + page.selectedIp + "）的应用"
-        if (page.hiddenOtherMains > 0) s += " · 其他网卡 " + page.hiddenOtherMains + " 个已隐藏"
+            return tr("拖入 .exe / .lnk 即可绑定到目标网卡；关联进程默认收起，点「N 关联」展开")
+        var s = trf("仅显示绑定到 {1}（{2}）的应用", page.selectedNicName, page.selectedIp)
+        if (page.hiddenOtherMains > 0) s += trf(" · 其他网卡 {1} 个已隐藏", page.hiddenOtherMains)
         return s
     }
     readonly property var sel: {
@@ -100,34 +110,35 @@ Item {
 
             StatTile {
                 Layout.fillWidth: true
-                label: "分流应用"
+                label: tr("分流应用")
                 value: String(page.counts.split)
-                hint: "严格 " + page.counts.strict + " · 兼容 " + page.counts.compat
-                      + ((page.counts.splitRelated || 0) > 0 ? " · 含 " + page.counts.splitRelated + " 个关联" : "")
+                hint: trf("严格 {1} · 兼容 {2}", page.counts.strict, page.counts.compat)
+                      + ((page.counts.splitRelated || 0) > 0
+                         ? trf(" · 含 {1} 个关联", page.counts.splitRelated) : "")
                 glyph: "\uE774"
                 tone: Theme.accent
             }
             StatTile {
                 Layout.fillWidth: true
-                label: "断网应用"
+                label: tr("断网应用")
                 value: String(page.counts.blocked)
-                hint: "新连接与已有连接全部阻断"
+                hint: tr("新连接与已有连接全部阻断")
                 glyph: "\uE72E"
                 tone: Theme.red
             }
             StatTile {
                 Layout.fillWidth: true
-                label: "生效规则"
+                label: tr("生效规则")
                 value: page.counts.effective + " / " + page.counts.max
-                hint: "内核驱动同时生效上限"
+                hint: tr("内核驱动同时生效上限")
                 glyph: "\uE945"
                 tone: Theme.amber
             }
             StatTile {
                 Layout.fillWidth: true
-                label: "引擎状态"
-                value: st.active ? "运行中" : (page.counts.effective > 0 ? "已暂停" : "待命")
-                hint: st.active ? "规则已下发到 WFP 驱动" : "添加应用后自动生效"
+                label: tr("引擎状态")
+                value: st.active ? tr("运行中") : (page.counts.effective > 0 ? tr("已暂停") : tr("待命"))
+                hint: st.active ? tr("规则已下发到 WFP 驱动") : tr("添加应用后自动生效")
                 glyph: st.active ? "\uE73E" : "\uE769"
                 tone: st.active ? Theme.green : Theme.muted
             }
@@ -157,7 +168,7 @@ Item {
                         objectName: "npAddAppButton"
                         variant: "primary"
                         glyph: "\uE710"
-                        text: "添加应用"
+                        text: tr("添加应用")
                         fontSize: 12
                         implicitHeight: 32
                         onClicked: page.addAppRequested()
@@ -241,7 +252,7 @@ Item {
                                             border.color: Theme.rgba(Theme.accent, 0.3)
                                             Text {
                                                 anchors.centerIn: parent
-                                                text: "关联"
+                                                text: tr("关联")
                                                 color: Theme.accentHi
                                                 font.family: Theme.font
                                                 font.pixelSize: 10
@@ -250,7 +261,7 @@ Item {
                                         }
                                         Chip {
                                             visible: modelData.blocked
-                                            text: "断网优先"
+                                            text: tr("断网优先")
                                             tone: Theme.red
                                         }
                                     }
@@ -260,7 +271,7 @@ Item {
                                         Text {
                                             Layout.fillWidth: true
                                             text: modelData.related
-                                                  ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.app)
+                                                  ? trf("随 {1} 加入 · {2}", modelData.groupName || tr("主程序"), modelData.app)
                                                   : modelData.app
                                             color: Theme.muted
                                             font.family: Theme.font
@@ -283,7 +294,7 @@ Item {
                                                 anchors.centerIn: parent
                                                 spacing: 2
                                                 Text {
-                                                    text: modelData.relatedCount + " 关联"
+                                                    text: trf("{1} 关联", modelData.relatedCount)
                                                     color: Theme.accentHi
                                                     font.family: Theme.font
                                                     font.pixelSize: 10
@@ -304,8 +315,8 @@ Item {
                                             ToolTip.visible: splitExpandHover.hovered
                                             ToolTip.delay: 350
                                             ToolTip.text: modelData.expanded
-                                                          ? "收起关联程序"
-                                                          : ("查看全部 " + modelData.relatedCount + " 个关联程序")
+                                                          ? tr("收起关联程序")
+                                                          : trf("查看全部 {1} 个关联程序", modelData.relatedCount)
                                         }
                                     }
                                 }
@@ -314,7 +325,7 @@ Item {
                                     Layout.preferredWidth: 100
                                     spacing: 2
                                     Text {
-                                        text: modelData.target.length ? modelData.target : "全部流量"
+                                        text: modelData.target.length ? modelData.target : tr("全部流量")
                                         color: Theme.text
                                         font.family: Theme.font
                                         font.pixelSize: 12
@@ -362,7 +373,7 @@ Item {
                                     NpButton {
                                         variant: "ghost"
                                         glyph: "\uE8AB"
-                                        text: "模式"
+                                        text: tr("模式")
                                         implicitHeight: 30
                                         fontSize: 12
                                         onClicked: backend.toggleMode(modelData.app)
@@ -402,8 +413,8 @@ Item {
                             }
                             Text {
                                 Layout.fillWidth: true
-                                text: "另有 " + page.hiddenOtherMains
-                                      + " 个应用绑定在其他网卡，已按当前目标网卡隐藏；切换右侧目标网卡即可查看。"
+                                text: trf("另有 {1} 个应用绑定在其他网卡，已按当前目标网卡隐藏；切换右侧目标网卡即可查看。",
+                                        page.hiddenOtherMains)
                                 color: Theme.dim
                                 font.family: Theme.font
                                 font.pixelSize: 11
@@ -419,16 +430,16 @@ Item {
                         glyph: "\uE8AB"
                         hintMaxWidth: 470
                         title: page.selectedIp.length
-                               ? ("「" + page.selectedNicName + "」还没有绑定应用")
-                               : "还没有绑定任何应用"
+                               ? trf("「{1}」还没有绑定应用", page.selectedNicName)
+                               : tr("还没有绑定任何应用")
                         hint: page.selectedIp.length
-                              ? ("当前目标网卡：" + page.selectedNicName + "（" + page.selectedIp + "）\n"
-                                 + "点击列表上方「添加应用」选择程序，或把 .exe / .lnk 拖到这里。\n"
+                              ? (trf("当前目标网卡：{1}（{2}）", page.selectedNicName, page.selectedIp) + "\n"
+                                 + tr("点击列表上方「添加应用」选择程序，或把 .exe / .lnk 拖到这里。") + "\n"
                                  + (page.hiddenOtherMains > 0
-                                    ? "绑定在其他网卡的 " + page.hiddenOtherMains
-                                      + " 个应用已隐藏，切换右侧目标网卡即可查看。"
-                                    : "绑定时会自动把同目录的关联进程一并绑定。"))
-                              : "先在右侧选择目标网卡，再点击列表上方「添加应用」选择程序，或把应用拖到这里。\n绑定时会自动把同目录的更新器、辅助程序等关联进程一并绑定；所有流量强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
+                                    ? trf("绑定在其他网卡的 {1} 个应用已隐藏，切换右侧目标网卡即可查看。",
+                                        page.hiddenOtherMains)
+                                    : tr("绑定时会自动把同目录的关联进程一并绑定。")))
+                              : tr("先在右侧选择目标网卡，再点击列表上方「添加应用」选择程序，或把应用拖到这里。\n绑定时会自动把同目录的更新器、辅助程序等关联进程一并绑定；所有流量强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。")
                     }
                 }
 
@@ -454,8 +465,8 @@ Item {
 
                 NpCard {
                     Layout.fillWidth: true
-                    title: "目标网卡"
-                    subtitle: "绑定后的应用将强制从此网卡收发流量"
+                    title: tr("目标网卡")
+                    subtitle: tr("绑定后的应用将强制从此网卡收发流量")
                     icon: "\uE774"
                     iconColor: Theme.cyan
 
@@ -500,7 +511,7 @@ Item {
                             }
                             Text {
                                 Layout.fillWidth: true
-                                text: page.sel ? (page.sel.kindLabel + " · " + page.sel.status) : "未检测到可用网卡"
+                                text: page.sel ? (tr(page.sel.kindLabel) + " · " + tr(page.sel.status)) : tr("未检测到可用网卡")
                                 color: Theme.dim
                                 font.family: Theme.font
                                 font.pixelSize: 12
@@ -534,7 +545,7 @@ Item {
                                     color: Theme.accent
                                 }
                                 Text {
-                                    text: "上行"
+                                    text: tr("上行")
                                     color: Theme.dim
                                     font.family: Theme.font
                                     font.pixelSize: 11
@@ -559,7 +570,7 @@ Item {
                                     color: Theme.green
                                 }
                                 Text {
-                                    text: "下行"
+                                    text: tr("下行")
                                     color: Theme.dim
                                     font.family: Theme.font
                                     font.pixelSize: 11
@@ -575,7 +586,7 @@ Item {
                         }
                         Item { Layout.fillWidth: true }
                         Text {
-                            text: "实时 · 近 60 秒"
+                            text: tr("实时 · 近 60 秒")
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 11
@@ -607,7 +618,7 @@ Item {
                             anchors.rightMargin: 4
                             spacing: 5
                             Text {
-                                text: "累计"
+                                text: tr("累计")
                                 color: Theme.muted
                                 font.family: Theme.font
                                 font.pixelSize: 11
@@ -634,13 +645,13 @@ Item {
                                 objectName: "npResetTraffic"
                                 variant: "ghost"
                                 glyph: "\uE72C"
-                                text: "重置"
+                                text: tr("重置")
                                 fontSize: 11
                                 implicitHeight: 26
                                 onClicked: backend.resetTrafficStats()
                                 ToolTip.visible: hovered
                                 ToolTip.delay: 500
-                                ToolTip.text: "清零累计流量统计（不影响实时速率与规则）"
+                                ToolTip.text: tr("清零累计流量统计（不影响实时速率与规则）")
                             }
                         }
                     }
@@ -649,8 +660,8 @@ Item {
                 NpCard {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    title: "实时连接"
-                    subtitle: "已绑定应用的活跃套接字"
+                    title: tr("实时连接")
+                    subtitle: tr("已绑定应用的活跃套接字")
                     icon: "\uE968"
                     iconColor: Theme.purple
 
@@ -712,7 +723,7 @@ Item {
                         Text {
                             visible: connList.count === 0
                             anchors.centerIn: parent
-                            text: "暂无活跃连接"
+                            text: tr("暂无活跃连接")
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 12

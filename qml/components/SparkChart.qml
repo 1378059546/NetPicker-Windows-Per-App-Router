@@ -8,11 +8,13 @@ Canvas {
     property var downData: []
     property string upColor: "#4d9bff"
     property string downColor: "#35d39a"
+    readonly property string waitText: backend ? backend.i18n("等待流量数据…", backend.language) : "等待流量数据…"
 
     implicitHeight: 88
 
     onUpDataChanged: requestPaint()
     onDownDataChanged: requestPaint()
+    onWaitTextChanged: requestPaint()
     onWidthChanged: requestPaint()
     onHeightChanged: requestPaint()
 
@@ -54,7 +56,7 @@ Canvas {
             ctx.fillStyle = "rgba(255,255,255,0.22)"
             ctx.font = "12px 'Microsoft YaHei UI'"
             ctx.textAlign = "center"
-            ctx.fillText("等待流量数据…", w / 2, h / 2 + 4)
+            ctx.fillText(root.waitText, w / 2, h / 2 + 4)
             return
         }
         var maxV = Math.max(seriesMax(upData || [], n), seriesMax(downData || [], n))

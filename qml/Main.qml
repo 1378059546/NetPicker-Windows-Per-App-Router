@@ -13,7 +13,7 @@ ApplicationWindow {
     minimumWidth: 1100
     minimumHeight: 700
     visible: true
-    title: "NetPicker · 应用分流与断网"
+    title: tr("NetPicker · 应用分流与断网")
     color: Theme.bg
     font.family: Theme.font
     font.pixelSize: 13
@@ -22,11 +22,21 @@ ApplicationWindow {
     property int pageIndex: 0
     property bool quitting: false
 
-    readonly property string pageTitle: ["应用分流", "应用断网", "设置"][pageIndex]
+    function tr(s) {
+        return backend ? backend.i18n(s, backend.language) : s
+    }
+    function trf(s) {
+        var r = tr(s)
+        for (var i = 1; i < arguments.length; i++)
+            r = r.replace("{" + i + "}", String(arguments[i]))
+        return r
+    }
+
+    readonly property string pageTitle: [tr("应用分流"), tr("应用断网"), tr("设置")][pageIndex]
     readonly property string pageSubtitle: [
-        "通过 WFP 驱动把指定应用及关联进程的流量强制绑定到所选网卡，掉线即阻断、绝不回退",
-        "把应用拖入断网列表，自动连同关联进程一并切断联网；也可从任意位置手动选择程序",
-        "启动行为、托盘驻留与内核引擎状态"
+        tr("通过 WFP 驱动把指定应用及关联进程的流量强制绑定到所选网卡，掉线即阻断、绝不回退"),
+        tr("把应用拖入断网列表，自动连同关联进程一并切断联网；也可从任意位置手动选择程序"),
+        tr("启动行为、托盘驻留与内核引擎状态")
     ][pageIndex]
 
     Connections {
@@ -186,7 +196,7 @@ ApplicationWindow {
                             font.weight: Font.Bold
                         }
                         Text {
-                            text: "WFP 应用分流与断网"
+                            text: tr("WFP 应用分流与断网")
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 10
@@ -198,7 +208,7 @@ ApplicationWindow {
                     Layout.leftMargin: 10
                     Layout.topMargin: 2
                     Layout.bottomMargin: 4
-                    text: "工作台"
+                    text: tr("工作台")
                     color: Theme.muted
                     font.family: Theme.font
                     font.pixelSize: 11
@@ -207,7 +217,7 @@ ApplicationWindow {
                 NavItem {
                     Layout.fillWidth: true
                     glyph: "\uE774"
-                    text: "应用分流"
+                    text: tr("应用分流")
                     active: appWindow.pageIndex === 0
                     badge: appWindow.st.counts ? appWindow.st.counts.split : 0
                     onClicked: appWindow.pageIndex = 0
@@ -215,7 +225,7 @@ ApplicationWindow {
                 NavItem {
                     Layout.fillWidth: true
                     glyph: "\uE72E"
-                    text: "应用断网"
+                    text: tr("应用断网")
                     active: appWindow.pageIndex === 1
                     badge: appWindow.st.counts ? appWindow.st.counts.blocked : 0
                     onClicked: appWindow.pageIndex = 1
@@ -223,7 +233,7 @@ ApplicationWindow {
                 NavItem {
                     Layout.fillWidth: true
                     glyph: "\uE713"
-                    text: "设置"
+                    text: tr("设置")
                     active: appWindow.pageIndex === 2
                     onClicked: appWindow.pageIndex = 2
                 }
@@ -252,8 +262,8 @@ ApplicationWindow {
                                        : (appWindow.st.hasRules ? Theme.amber : Theme.muted)
                             }
                             Text {
-                                text: appWindow.st.active ? "规则运行中"
-                                      : (appWindow.st.hasRules ? "规则已暂停" : "等待配置")
+                                text: appWindow.st.active ? tr("规则运行中")
+                                      : (appWindow.st.hasRules ? tr("规则已暂停") : tr("等待配置"))
                                 color: Theme.text
                                 font.family: Theme.font
                                 font.pixelSize: 12
@@ -261,9 +271,10 @@ ApplicationWindow {
                             }
                         }
                         Text {
-                            text: "内核规则 " + (appWindow.st.counts ? appWindow.st.counts.effective : 0)
-                                  + " / " + (appWindow.st.counts ? appWindow.st.counts.max : 32)
-                                  + "  ·  v" + appWindow.st.version
+                            text: trf("内核规则 {1} / {2}  ·  v{3}",
+                                    appWindow.st.counts ? appWindow.st.counts.effective : 0,
+                                    appWindow.st.counts ? appWindow.st.counts.max : 32,
+                                    appWindow.st.version)
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 11
@@ -332,13 +343,13 @@ ApplicationWindow {
                         NpButton {
                             visible: appWindow.pageIndex === 0
                             glyph: appWindow.st.active ? "\uE769" : "\uE768"
-                            text: appWindow.st.active ? "暂停" : "启动"
+                            text: appWindow.st.active ? tr("暂停") : tr("启动")
                             onClicked: backend.toggleActive()
                         }
                         NpButton {
                             visible: appWindow.pageIndex === 1
                             glyph: "\uE72C"
-                            text: "刷新"
+                            text: tr("刷新")
                             onClicked: {
                                 backend.refreshInventory()
                                 backend.refreshNics()
@@ -348,7 +359,7 @@ ApplicationWindow {
                             visible: appWindow.pageIndex === 1
                             variant: "primary"
                             glyph: "\uE710"
-                            text: "选择应用"
+                            text: tr("选择应用")
                             onClicked: backend.pickApps("block")
                         }
                     }
@@ -410,7 +421,7 @@ ApplicationWindow {
                     }
                 }
                 Text {
-                    text: "退出并释放规则？"
+                    text: tr("退出并释放规则？")
                     color: Theme.text
                     font.family: Theme.font
                     font.pixelSize: 16
@@ -420,7 +431,7 @@ ApplicationWindow {
 
             Text {
                 Layout.fillWidth: true
-                text: "退出后 NetPicker 会清除内核中的全部分流与断网规则，并删除开机自动重放记录。已绑定应用的流量将恢复正常网络访问，托盘图标也会移除。"
+                text: tr("退出后 NetPicker 会清除内核中的全部分流与断网规则，并删除开机自动重放记录。已绑定应用的流量将恢复正常网络访问，托盘图标也会移除。")
                 color: Theme.dim
                 font.family: Theme.font
                 font.pixelSize: 12
@@ -434,12 +445,12 @@ ApplicationWindow {
                 spacing: 10
                 Item { Layout.fillWidth: true }
                 NpButton {
-                    text: "取消"
+                    text: tr("取消")
                     onClicked: confirmPopup.close()
                 }
                 NpButton {
                     variant: "danger"
-                    text: "退出并释放"
+                    text: tr("退出并释放")
                     onClicked: {
                         confirmPopup.close()
                         appWindow.quitting = true

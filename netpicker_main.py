@@ -55,8 +55,36 @@ def _acquire_single_instance() -> bool:
         user32 = ctypes.windll.user32
         user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         user32.FindWindowW.restype = wintypes.HWND
-        for _ in range(12):
-            hwnd = user32.FindWindowW(None, _APP_TITLE)
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+
+        def find_main_window() -> int:
+            # The window title is localized (e.g. "NetPicker · ..."), so match
+            # the "NetPicker" prefix instead of one fixed Chinese title.
+            hits = []
+
+            def cb(hwnd, _lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, 255)
+                if buf.value.startswith("NetPicker"):
+                    hits.append(int(hwnd))
+                    return False
+                return True
+
+            user32.EnumWindows(enum_proc(cb), 0)
+            return hits[0] if hits else 0
+
+        for _ in range(14):
+            hwnd = find_main_window()
             if hwnd:
                 user32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 user32.SetForegroundWindow(hwnd)

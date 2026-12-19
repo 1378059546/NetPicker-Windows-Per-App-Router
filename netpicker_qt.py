@@ -24,6 +24,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QFileDialog
 
 import netpicker_core as core
+import netpicker_i18n as i18n_mod
 import rulectl  # type: ignore
 
 
@@ -80,6 +81,7 @@ def _urls_to_paths(paths) -> list[str]:
 
 class NetPickerBackend(QObject):
     stateChanged = Signal()
+    languageChanged = Signal()
     splitRulesChanged = Signal()
     runningAppsChanged = Signal()
     appCatalogChanged = Signal()
@@ -102,8 +104,13 @@ class NetPickerBackend(QObject):
         self._active = False
         self._exiting = False
         self._busy = False
-        self._status = "正在初始化..."
         self._settings = core.load_settings()
+        self._language = (
+            i18n_mod.DEFAULT_LANGUAGE if self._demo
+            else i18n_mod.normalize_language(self._settings.get("language"))
+        )
+        i18n_mod.set_language(self._language)
+        self._status = i18n_mod.tr("正在初始化...", self._language)
         self._split: list[dict] = []
         self._blocked: list[dict] = []
         self._adapters: list[dict] = []
@@ -166,7 +173,10 @@ class NetPickerBackend(QObject):
             self._seed_demo()
             return
 
-        self._tray = core.TrayIcon(lambda ev: self._events.put(("tray", ev)))
+        self._tray = core.TrayIcon(
+            lambda ev: self._events.put(("tray", ev)),
+            language=self._language,
+        )
         try:
             self._tray.start()
             self._tray_ok = bool(self._tray.ok)
@@ -200,6 +210,7 @@ class NetPickerBackend(QObject):
             "paused": bool(combined) and not self._active,
             "busy": self._busy,
             "status": self._status,
+            "language": self._language,
             "counts": {
                 "split": len(split_main),
                 "splitRelated": max(0, len(self._split) - len(split_main)),
@@ -227,6 +238,59 @@ class NetPickerBackend(QObject):
     def state(self):
         return self._state()
 
+    @Property(str, notify=languageChanged)
+    def language(self):
+        return self._language
+
+    @Property("QVariantList", notify=languageChanged)
+    def languages(self):
+        return [
+            {"text": item["label"], "value": item["code"]}
+            for item in i18n_mod.LANGUAGES
+        ]
+
+    @Slot(str, str, result=str)
+    def i18n(self, text: str, lang: str = "") -> str:
+        """Translate a QML source string for the requested language."""
+        return i18n_mod.tr(text, lang or self._language)
+
+    @Slot(str)
+    def setLanguage(self, code: str) -> None:
+        new_lang = i18n_mod.normalize_language(code)
+        if new_lang == self._language:
+            return
+        self._language = new_lang
+        i18n_mod.set_language(new_lang)
+        if not self._demo:
+            try:
+                settings = core.load_settings()
+                settings["language"] = new_lang
+                core.save_settings(settings)
+                self._settings = settings
+            except Exception as e:
+                self._log_error("set_language", e)
+                self._post(
+                    "error",
+                    i18n_mod.tr("保存设置失败: {e}", new_lang, e=e),
+                )
+        if self._tray is not None:
+            try:
+                self._tray.set_language(new_lang)
+            except Exception:
+                pass
+        combined = core.merge_rules(self._split, self._blocked)
+        if self._active and combined:
+            self._status = i18n_mod.tr(
+                "已恢复 {n} 条规则，分流引擎运行中", new_lang, n=len(combined))
+        elif combined:
+            self._status = i18n_mod.tr(
+                "已暂停全部规则，当前网络不受 NetPicker 限制", new_lang)
+        else:
+            self._status = i18n_mod.tr("服务就绪，等待添加应用", new_lang)
+        self.languageChanged.emit()
+        self.splitRulesChanged.emit()
+        self.stateChanged.emit()
+
     def _rules_view(self) -> list[dict]:
         out = []
         blocked_keys = {core._norm_key(e.get("app", "")) for e in self._blocked}
@@ -243,14 +307,15 @@ class NetPickerBackend(QObject):
             cutoff4 = bool(r.get("cutoff_v4"))
             cutoff6 = bool(r.get("cutoff_v6"))
             if blocked:
-                status, level = "已断网", "danger"
+                status, level = i18n_mod.tr("已断网", self._language), "danger"
             elif not self._active:
-                status, level = "已暂停", "muted"
+                status, level = i18n_mod.tr("已暂停", self._language), "muted"
             elif cutoff4 or cutoff6:
                 fams = "/".join(x for x, k in (("IPv4", cutoff4), ("IPv6", cutoff6)) if k)
-                status, level = f"目标不可达({fams})", "warn"
+                status = i18n_mod.tr("目标不可达({fams})", self._language, fams=fams)
+                level = "warn"
             else:
-                status, level = "有效", "ok"
+                status, level = i18n_mod.tr("有效", self._language), "ok"
             mode = "strict" if str(r.get("mode", "")).lower() == "strict" else "compat"
             related = bool(r.get("related"))
             group = str(r.get("group") or "")
@@ -263,7 +328,7 @@ class NetPickerBackend(QObject):
                 "ipv6": str(r.get("ipv6") or ""),
                 "proto": str(r.get("proto") or "both"),
                 "mode": mode,
-                "modeLabel": "严格" if mode == "strict" else "兼容",
+                "modeLabel": i18n_mod.tr("严格" if mode == "strict" else "兼容", self._language),
                 "status": status,
                 "level": level,
                 "blocked": blocked,
@@ -349,6 +414,9 @@ class NetPickerBackend(QObject):
     # ------------------------------------------------------------------
     def _post(self, kind: str, payload=None) -> None:
         self._events.put((kind, payload))
+
+    def _t(self, text: str, **kwargs) -> str:
+        return i18n_mod.tr(text, self._language, **kwargs)
 
     def _log_error(self, where: str, exc: BaseException) -> None:
         try:
@@ -464,15 +532,15 @@ class NetPickerBackend(QObject):
             core.run_cmd(["sc.exe", "config", core.DRIVER_SVC, "start=", "auto", "binPath=", sys_path])
         code, out = core.sc("start", core.DRIVER_SVC)
         if code not in (0, 1056):
-            raise RuntimeError(f"驱动启动失败({code}): {out}")
+            raise RuntimeError(self._t("驱动启动失败({code}): {out}", code=code, out=out))
         if core.service_state(core.AGENT_SVC) == "not installed":
             setup = core.wfp_setup_path()
             code, out = core.run_cmd([setup, "install-service"])
             if code != 0:
-                raise RuntimeError(f"安装过滤服务失败({code}): {out}")
+                raise RuntimeError(self._t("安装过滤服务失败({code}): {out}", code=code, out=out))
         code, out = core.sc("start", core.AGENT_SVC)
         if code not in (0, 1056):
-            raise RuntimeError(f"过滤服务启动失败({code}): {out}")
+            raise RuntimeError(self._t("过滤服务启动失败({code}): {out}", code=code, out=out))
 
     def _probe_driver(self) -> dict:
         try:
@@ -498,7 +566,7 @@ class NetPickerBackend(QObject):
     def _bootstrap_worker(self) -> None:
         try:
             with self._ops_lock:
-                self._post("status", "正在初始化 WFP 驱动与过滤服务...")
+                self._post("status", self._t("正在初始化 WFP 驱动与过滤服务..."))
                 self._ensure_services()
                 split = core.load_rules()
                 blocked = core.load_blocked()
@@ -529,18 +597,21 @@ class NetPickerBackend(QObject):
             self._post("split", self._split)
             self._post("driver", self._driver_status)
             self._post("busy", False)
-            self._post("status", f"已恢复 {n} 条规则，分流引擎运行中" if n else "服务就绪，等待添加应用")
+            self._post("status", self._t("已恢复 {n} 条规则，分流引擎运行中", n=n)
+                       if n else self._t("服务就绪，等待添加应用"))
             self._post("refresh_all")
         except Exception as e:
             self._log_error("bootstrap", e)
             self._post("busy", False)
-            self._post("error", f"初始化失败: {e}")
+            self._post("error", self._t("初始化失败: {e}", e=e))
 
     def _apply_lists(self, split: list[dict], blocked: list[dict], push: bool = True) -> list[dict]:
         """Push/save a new state. Caller holds _ops_lock."""
         combined = core.merge_rules(split, blocked)
         if len(combined) > core.MAX_RULES:
-            raise ValueError(f"规则数量 {len(combined)} 超过驱动上限 {core.MAX_RULES}，请移除部分应用")
+            raise ValueError(self._t(
+                "规则数量 {n} 超过驱动上限 {max}，请移除部分应用",
+                n=len(combined), max=core.MAX_RULES))
         if push:
             if combined:
                 self._ensure_services()
@@ -642,7 +713,7 @@ class NetPickerBackend(QObject):
                 self._post("adapters", out)
             except Exception as e:
                 self._log_error("refresh_nics", e)
-                self._toast(f"刷新网卡失败: {e}", "error")
+                self._toast(self._t("刷新网卡失败: {e}", e=e), "error")
         threading.Thread(target=work, daemon=True).start()
 
     @Slot()
@@ -704,7 +775,7 @@ class NetPickerBackend(QObject):
                         self._pushed_sig = None
                         core.clear_driver_rules()
                         self._post("busy", False)
-                        self._post("status", "没有可生效的规则，请先添加应用")
+                        self._post("status", self._t("没有可生效的规则，请先添加应用"))
                         return
                     self._ensure_services()
                     core.push_rules(combined)
@@ -717,12 +788,12 @@ class NetPickerBackend(QObject):
                 self._post("split", self._split)
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
-                self._post("status", f"{n} 条规则已生效")
-                self._toast("分流与断网规则已启动", "success")
+                self._post("status", self._t("{n} 条规则已生效", n=n))
+                self._toast(self._t("分流与断网规则已启动"), "success")
             except Exception as e:
                 self._log_error("start_rules", e)
                 self._post("busy", False)
-                self._post("error", f"启动失败: {e}")
+                self._post("error", self._t("启动失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     @Slot()
@@ -737,12 +808,12 @@ class NetPickerBackend(QObject):
                     self._driver_status = self._probe_driver()
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
-                self._post("status", "已暂停全部规则，当前网络不受 NetPicker 限制")
-                self._toast("已暂停全部规则", "info")
+                self._post("status", self._t("已暂停全部规则，当前网络不受 NetPicker 限制"))
+                self._toast(self._t("已暂停全部规则"), "info")
             except Exception as e:
                 self._log_error("stop_rules", e)
                 self._post("busy", False)
-                self._post("error", f"暂停失败: {e}")
+                self._post("error", self._t("暂停失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     @Slot("QVariantList")
@@ -764,7 +835,7 @@ class NetPickerBackend(QObject):
                 with self._ops_lock:
                     adapter = self._pick_adapter(ip)
                     if not adapter:
-                        raise RuntimeError("没有可用的网卡，请先刷新网卡")
+                        raise RuntimeError(self._t("没有可用的网卡，请先刷新网卡"))
                     split = core.load_rules()
                     blocked = core.load_blocked()
                     seen_req: set[str] = set()
@@ -777,9 +848,9 @@ class NetPickerBackend(QObject):
                         if not app:
                             continue
                         if not os.path.isfile(app):
-                            raise RuntimeError(f"文件不存在: {app}")
+                            raise RuntimeError(self._t("文件不存在: {app}", app=app))
                         if core._norm_key(app) == core._norm_key(sys.executable):
-                            raise RuntimeError("不能绑定 NetPicker 自身")
+                            raise RuntimeError(self._t("不能绑定 NetPicker 自身"))
                         key = core._norm_key(app)
                         if key in seen_req:
                             continue
@@ -812,25 +883,35 @@ class NetPickerBackend(QObject):
                 main_names = [Path(r.get("app", "")).stem for r in added_mains]
                 rel_names = [Path(r.get("app", "")).stem for r in added_related]
                 nic = f"{adapter.get('name')} ({adapter.get('ip')})"
+                sep = self._t("、")
+                etc = self._t(" 等")
                 if rel_names:
-                    shown = "、".join(rel_names[:5]) + (" 等" if len(rel_names) > 5 else "")
-                    msg = (f"已绑定 {'、'.join(main_names)} 及 {len(rel_names)} 个关联程序"
-                           f"（{shown}）到 {nic}")
+                    shown = sep.join(rel_names[:5]) + (etc if len(rel_names) > 5 else "")
+                    msg = self._t(
+                        "已绑定 {mains} 及 {n} 个关联程序（{shown}）到 {nic}",
+                        mains=sep.join(main_names), n=len(rel_names), shown=shown, nic=nic)
                 else:
-                    msg = f"已绑定 {'、'.join(main_names)} 到 {nic}"
+                    msg = self._t("已绑定 {mains} 到 {nic}",
+                                  mains=sep.join(main_names), nic=nic)
                 if removed_block:
-                    msg += f"，并从断网列表恢复 {removed_block} 个"
+                    msg += self._t("，并从断网列表恢复 {n} 个", n=removed_block)
                 if limited:
-                    msg += f"（受 {core.MAX_RULES} 条规则上限或数量限制，部分关联程序未加入）"
+                    msg += self._t(
+                        "（受 {max} 条规则上限或数量限制，部分关联程序未加入）",
+                        max=core.MAX_RULES)
                 self._post("status", msg)
-                toast_msg = f"已绑定 {'、'.join(main_names[:2])}{' 等' if len(main_names) > 2 else ''}"
+                main_label = sep.join(main_names[:2]) + (etc if len(main_names) > 2 else "")
                 if rel_names:
-                    toast_msg += f" 及 {len(rel_names)} 个关联程序"
-                self._toast(toast_msg + " 到目标网卡", "success")
+                    toast_msg = self._t(
+                        "已绑定 {names} 及 {n} 个关联程序到目标网卡",
+                        names=main_label, n=len(rel_names))
+                else:
+                    toast_msg = self._t("已绑定 {names} 到目标网卡", names=main_label)
+                self._toast(toast_msg, "success")
             except Exception as e:
                 self._log_error("add_apps", e)
                 self._post("busy", False)
-                self._post("error", f"添加失败: {e}")
+                self._post("error", self._t("添加失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     @Slot(str)
@@ -850,15 +931,19 @@ class NetPickerBackend(QObject):
                 base_name = Path(app).stem
                 extra = max(0, len(removed) - 1)
                 if extra:
-                    self._post("status", f"已移除绑定: {base_name} 及 {extra} 个关联程序")
-                    self._toast(f"已移除 {base_name} 及其 {extra} 个关联程序的绑定", "info")
+                    self._post("status", self._t(
+                        "已移除绑定: {base} 及 {extra} 个关联程序",
+                        base=base_name, extra=extra))
+                    self._toast(self._t(
+                        "已移除 {base} 及其 {extra} 个关联程序的绑定",
+                        base=base_name, extra=extra), "info")
                 else:
-                    self._post("status", f"已移除绑定: {base_name}")
-                    self._toast(f"已移除绑定: {base_name}", "info")
+                    self._post("status", self._t("已移除绑定: {base}", base=base_name))
+                    self._toast(self._t("已移除绑定: {base}", base=base_name), "info")
             except Exception as e:
                 self._log_error("remove_app", e)
                 self._post("busy", False)
-                self._post("error", f"移除失败: {e}")
+                self._post("error", self._t("移除失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     @Slot(str)
@@ -895,14 +980,19 @@ class NetPickerBackend(QObject):
                 self._post("split", self._split)
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
-                label = "严格" if new_mode == "strict" else "兼容"
-                suffix = f" 及 {extra} 个关联程序" if extra else ""
-                self._post("status", f"{Path(app).stem}{suffix} 已切换为{label}模式（需重启应用生效）")
-                self._toast(f"{Path(app).stem}{suffix} → {label}模式", "info")
+                label = self._t("严格" if new_mode == "strict" else "兼容")
+                suffix = self._t(" 及 {extra} 个关联程序", extra=extra) if extra else ""
+                app_stem = Path(app).stem
+                self._post("status", self._t(
+                    "{name}{suffix} 已切换为{mode}模式（需重启应用生效）",
+                    name=app_stem, suffix=suffix, mode=label))
+                self._toast(self._t(
+                    "{name}{suffix} → {mode}模式",
+                    name=app_stem, suffix=suffix, mode=label), "info")
             except Exception as e:
                 self._log_error("toggle_mode", e)
                 self._post("busy", False)
-                self._post("error", f"切换模式失败: {e}")
+                self._post("error", self._t("切换模式失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------------
@@ -935,11 +1025,11 @@ class NetPickerBackend(QObject):
                         if not app:
                             continue
                         if getattr(sys, "frozen", False) and core._norm_key(app) == core._norm_key(sys.executable):
-                            raise RuntimeError("不能切断 NetPicker 自身的网络")
+                            raise RuntimeError(self._t("不能切断 NetPicker 自身的网络"))
                         if Path(app).stem.lower() == "netpickerwfpagent":
-                            raise RuntimeError("不能切断 NetPicker 过滤服务")
+                            raise RuntimeError(self._t("不能切断 NetPicker 过滤服务"))
                         if not os.path.isfile(app):
-                            raise RuntimeError(f"文件不存在: {app}")
+                            raise RuntimeError(self._t("文件不存在: {app}", app=app))
                         key = core._norm_key(app)
                         if key in seen_req:
                             continue
@@ -950,9 +1040,9 @@ class NetPickerBackend(QObject):
                         )
                         combined_len = len(core.merge_rules(split, out))
                         if combined_len > core.MAX_RULES:
-                            raise RuntimeError(
-                                f"规则数量超过驱动上限 {core.MAX_RULES}，请先移除部分断网或分流应用"
-                            )
+                            raise RuntimeError(self._t(
+                                "规则数量超过驱动上限 {max}，请先移除部分断网或分流应用",
+                                max=core.MAX_RULES))
                         # Step 2: bundle helper executables shipped with the same app,
                         # bounded by the remaining driver rule budget.  A helper that
                         # already has a split rule is still blocked (block wins, net
@@ -984,7 +1074,7 @@ class NetPickerBackend(QObject):
                         added.extend(added_rel)
                     if not added:
                         self._post("busy", False)
-                        self._post("status", "所选应用及其关联进程已在断网列表中")
+                        self._post("status", self._t("所选应用及其关联进程已在断网列表中"))
                         return
                     self._apply_lists(split, blocked, push=True)
                 self._post("split", self._split)
@@ -993,32 +1083,36 @@ class NetPickerBackend(QObject):
                 self._post("refresh_all")
                 main_names = [e["name"] for e in added if not e.get("related")]
                 rel_names = [e["name"] for e in added if e.get("related")]
-                note = f"（受 {core.MAX_RULES} 条规则上限限制，部分关联程序未加入）" if limited else ""
+                sep = self._t("、")
+                etc = self._t(" 等")
+                note = (self._t("（受 {max} 条规则上限限制，部分关联程序未加入）",
+                                max=core.MAX_RULES) if limited else "")
                 if main_names and rel_names:
-                    shown = "、".join(rel_names[:5]) + (" 等" if len(rel_names) > 5 else "")
-                    self._post(
-                        "status",
-                        f"已切断联网: {'、'.join(main_names)}，并自动加入 {len(rel_names)} 个关联程序（{shown}）{note}",
-                    )
-                    self._toast(
-                        f"已切断 {'、'.join(main_names[:2])}{' 等' if len(main_names) > 2 else ''} 及 {len(rel_names)} 个关联程序的联网",
-                        "danger",
-                    )
+                    shown = sep.join(rel_names[:5]) + (etc if len(rel_names) > 5 else "")
+                    self._post("status", self._t(
+                        "已切断联网: {mains}，并自动加入 {n} 个关联程序（{shown}）{note}",
+                        mains=sep.join(main_names), n=len(rel_names), shown=shown, note=note))
+                    main_label = sep.join(main_names[:2]) + (etc if len(main_names) > 2 else "")
+                    self._toast(self._t(
+                        "已切断 {names} 及 {n} 个关联程序的联网",
+                        names=main_label, n=len(rel_names)), "danger")
                 elif rel_names:
-                    shown = "、".join(rel_names[:5]) + (" 等" if len(rel_names) > 5 else "")
-                    self._post(
-                        "status",
-                        f"已自动加入 {len(rel_names)} 个关联程序: {shown}{note}",
-                    )
-                    self._toast(f"已自动加入 {len(rel_names)} 个关联程序并切断联网", "danger")
+                    shown = sep.join(rel_names[:5]) + (etc if len(rel_names) > 5 else "")
+                    self._post("status", self._t(
+                        "已自动加入 {n} 个关联程序: {shown}{note}",
+                        n=len(rel_names), shown=shown, note=note))
+                    self._toast(self._t(
+                        "已自动加入 {n} 个关联程序并切断联网", n=len(rel_names)), "danger")
                 else:
-                    names = "、".join(main_names)
-                    self._post("status", f"已切断联网: {names}（新连接与已有连接均已阻断）{note}")
-                    self._toast(f"已切断 {names} 的联网", "danger")
+                    names = sep.join(main_names)
+                    self._post("status", self._t(
+                        "已切断联网: {names}（新连接与已有连接均已阻断）{note}",
+                        names=names, note=note))
+                    self._toast(self._t("已切断 {names} 的联网", names=names), "danger")
             except Exception as e:
                 self._log_error("block_apps", e)
                 self._post("busy", False)
-                self._post("error", f"断网失败: {e}")
+                self._post("error", self._t("断网失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     @Slot(str)
@@ -1037,15 +1131,19 @@ class NetPickerBackend(QObject):
                 base_name = Path(app).stem
                 extra = max(0, len(removed) - 1)
                 if extra:
-                    self._post("status", f"已恢复联网: {base_name} 及 {extra} 个关联程序")
-                    self._toast(f"已恢复 {base_name} 及其 {extra} 个关联程序的联网", "success")
+                    self._post("status", self._t(
+                        "已恢复联网: {base} 及 {extra} 个关联程序",
+                        base=base_name, extra=extra))
+                    self._toast(self._t(
+                        "已恢复 {base} 及其 {extra} 个关联程序的联网",
+                        base=base_name, extra=extra), "success")
                 else:
-                    self._post("status", f"已恢复联网: {base_name}")
-                    self._toast(f"已恢复 {base_name} 的联网", "success")
+                    self._post("status", self._t("已恢复联网: {base}", base=base_name))
+                    self._toast(self._t("已恢复 {base} 的联网", base=base_name), "success")
             except Exception as e:
                 self._log_error("unblock_app", e)
                 self._post("busy", False)
-                self._post("error", f"恢复失败: {e}")
+                self._post("error", self._t("恢复失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------------
@@ -1065,10 +1163,10 @@ class NetPickerBackend(QObject):
                     core.save_settings(data)
                     self._settings = data
                 self._post("state")
-                self._toast("已开启开机自动启动" if enabled else "已关闭开机自动启动", "success")
+                self._toast(self._t("已开启开机自动启动" if enabled else "已关闭开机自动启动"), "success")
             except Exception as e:
                 self._log_error("set_autostart", e)
-                self._post("error", f"设置开机自启失败: {e}")
+                self._post("error", self._t("设置开机自启失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     @Slot(bool)
@@ -1080,10 +1178,10 @@ class NetPickerBackend(QObject):
             core.save_settings(data)
             self._settings = data
             self.stateChanged.emit()
-            self._toast("关闭窗口时将最小化到托盘" if enabled else "关闭窗口时将退出并释放规则", "info")
+            self._toast(self._t("关闭窗口时将最小化到托盘" if enabled else "关闭窗口时将退出并释放规则"), "info")
         except Exception as e:
             self._log_error("set_minimize_to_tray", e)
-            self.toastRequested.emit("error", f"保存设置失败: {e}")
+            self.toastRequested.emit("error", self._t("保存设置失败: {e}", e=e))
 
     @Slot(result=str)
     def closeAction(self) -> str:
@@ -1259,10 +1357,10 @@ class NetPickerBackend(QObject):
                 self._traffic_save_ts = time.time()
             self.trafficChanged.emit()
             self.nicRatesChanged.emit()
-            self._toast("已重置累计流量统计", "success")
+            self._toast(self._t("已重置累计流量统计"), "success")
         except Exception as e:
             self._log_error("reset_traffic_stats", e)
-            self._toast(f"重置流量统计失败: {e}", "error")
+            self._toast(self._t("重置流量统计失败: {e}", e=e), "error")
 
     def _tick(self) -> None:
         if self._exiting:
@@ -1324,7 +1422,7 @@ class NetPickerBackend(QObject):
         self._connections = rows[:300]
         self.connectionsChanged.emit()
         if err:
-            self._status = f"读取连接失败: {err}"
+            self._status = self._t("读取连接失败: {err}", err=err)
             self.stateChanged.emit()
         # Per-app throughput: unlisted apps drop to 0 immediately.
         rates: dict = {}
@@ -1366,7 +1464,7 @@ class NetPickerBackend(QObject):
             self._watchdog_last_err = message
             self._watchdog_last_err_ts = now
             self._log_error("watchdog", RuntimeError(message))
-            self._post("status", f"网卡状态同步失败: {message}")
+            self._post("status", self._t("网卡状态同步失败: {message}", message=message))
 
     def _watchdog_tick(self) -> None:
         snap = core.adapters_mod.snapshot_interfaces()
@@ -1397,11 +1495,11 @@ class NetPickerBackend(QObject):
             return
         if self._watchdog_last_err:
             self._watchdog_last_err = ""
-            self._post("status", f"网卡状态已恢复同步，共 {count} 条规则")
+            self._post("status", self._t("网卡状态已恢复同步，共 {count} 条规则", count=count))
         if changed:
             self._post("split", self._split)
             self._post("driver", self._driver_status)
-            self._post("status", f"检测到网卡状态变化，已自动更新 {count} 条规则")
+            self._post("status", self._t("检测到网卡状态变化，已自动更新 {count} 条规则", count=count))
 
 
     @Slot(QObject)
@@ -1420,7 +1518,7 @@ class NetPickerBackend(QObject):
             None,
             title,
             "",
-            "应用程序 (*.exe *.lnk);;所有文件 (*.*)",
+            self._t("应用程序 (*.exe *.lnk);;所有文件 (*.*)"),
             options=opts,
         )
         return [str(f) for f in (files or []) if str(f).strip()]
@@ -1429,7 +1527,7 @@ class NetPickerBackend(QObject):
     def pickApps(self, mode: str = "split") -> None:
         try:
             files = self._pick_files_native(
-                "选择要断网的应用" if mode == "block" else "选择要绑定网卡的应用")
+                self._t("选择要断网的应用" if mode == "block" else "选择要绑定网卡的应用"))
         except Exception as e:
             self._log_error("pick_apps", e)
             return
@@ -1444,7 +1542,7 @@ class NetPickerBackend(QObject):
     def browseApps(self):
         """Native file picker that only returns paths (used by the picker dialog)."""
         try:
-            return self._pick_files_native("选择要绑定网卡的应用")
+            return self._pick_files_native(self._t("选择要绑定网卡的应用"))
         except Exception as e:
             self._log_error("browse_apps", e)
             return []
@@ -1470,12 +1568,12 @@ class NetPickerBackend(QObject):
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
                 self._post("refresh_all")
-                self._post("status", "已恢复全部应用的联网")
-                self._toast(f"已恢复 {len(blocked_before)} 个应用的联网", "success")
+                self._post("status", self._t("已恢复全部应用的联网"))
+                self._toast(self._t("已恢复 {n} 个应用的联网", n=len(blocked_before)), "success")
             except Exception as e:
                 self._log_error("unblock_all", e)
                 self._post("busy", False)
-                self._post("error", f"恢复失败: {e}")
+                self._post("error", self._t("恢复失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
     def _seed_demo(self) -> None:
@@ -1486,7 +1584,7 @@ class NetPickerBackend(QObject):
         self._settings = {"autostart": True, "minimize_to_tray": True}
         self._tray_ok = True
         self._active = True
-        self._status = "已恢复 5 条规则，分流引擎运行中"
+        self._status = i18n_mod.tr("已恢复 {n} 条规则，分流引擎运行中", self._language, n=5)
         self._driver_status = {
             "ok": True, "version": 2, "rulesLoaded": 5, "bfeReady": 1,
             "packetsRewritten": 128412, "packetsBlocked": 97, "authHits": 3521, "bindHits": 1290,

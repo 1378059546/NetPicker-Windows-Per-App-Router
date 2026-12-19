@@ -326,6 +326,26 @@
 
 宿主机验证后状态（2026-12-19 11:07）：驱动保持 `64F3C30C8C3EA1AF`，`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；GUI 更新为 `294EE2EA76AC9EBBABA114D4279B0E135D4D5FA03D76FD63EEB413B181431F60`（174,872,355 字节），同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；`rules.json` 19 条分流（4 主程序：TIM / Firefox / GameViewer+8 关联 / Edge+7 关联，均在 USB 192.168.100.100；Edge 组投用后由用户在界面切为严格）+ `blocked_apps.json` 13 条断网合并 32 条；旧 exe/状态备份 `backup\host-20261219-1105\`；好友包 `dist\NetPicker-friend-test.zip` 已重建（181,471,091 字节，SHA256 前缀 `E5CC9FD146583014`，桌面副本更新）；使用说明与朋友安装指南的按钮位置文案已同步。
 
+### 软件多语言配置（简体中文 / English / 日本語，2026-12-19，Qt GUI）
+
+改动：
+- 新增 `netpicker_i18n.py`：以简体中文源串为键的 English / 日本語翻译表，支持 `{name}` / `{1}` 占位符、`normalize_language()`（`zh*→zh-CN`、`en*→en`、`ja*→ja`）与全局当前语言（供核心层复用）；缺失翻译自动回退中文。
+- `netpicker_qt.py`：新增 `languageChanged` 信号、`language` / `languages` 属性、`i18n(text, lang)` 槽与 `setLanguage(code)` 槽（非 demo 时写入 `settings.json` 的 `language` 字段、更新托盘语言、按当前状态重新生成本地化状态文案，并触发 `languageChanged` / `splitRulesChanged` / `stateChanged`）；`_rules_view()` 的规则状态与严格/兼容标签按当前语言输出；原生文件对话框标题/过滤文案、添加/移除/模式/断网/恢复/托盘自启/流量重置/错误提示等后端消息全部接入翻译；demo 模式默认中文且切换不写真实设置。
+- `netpicker_core.py`：`TrayIcon` 支持 `language` 构造参数与 `set_language()`（`NIM_MODIFY` 更新托盘提示，右键菜单“显示主界面/退出并释放规则”按当前语言生成）；驱动/规则上限等异常文案本地化。
+- `netpicker_main.py`：单实例激活窗口由原先精确匹配中文标题改为枚举可见窗口并匹配 `NetPicker` 前缀，兼容任意界面语言下的窗口标题。
+- QML：`Main.qml`、`SplitPage.qml`、`BlockPage.qml`、`SettingsPage.qml`、`AppPicker.qml`、`NpSelect.qml`、`SparkChart.qml` 全部可见文案改为 `tr("中文源串")` / `trf("模板 {1}", ...)`（通过 `backend.i18n(text, backend.language)` 读取，语言属性变化自动重算绑定）；`SettingsPage.qml` 新增“界面语言 / Language / 表示言語”卡片（`NpSelect`，选项 简体中文 / English / 日本語），切换即时生效；`SparkChart` 空数据文案随语言重绘；`AppPicker` 空已选提示增加 `wrapMode` 防止英文长句溢出。
+
+| 场景 | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 翻译覆盖 + 即时切换 | `build\i18n_test.py`（demo 后端加载真实 QML，读取全部 QML Text 文本与窗口标题） | PASS | 初始中文 174 条文本；`setLanguage("en")` 后窗口标题变为 `NetPicker · Split Routing & App Block`、出现 `Split Routing / App Blocking / Add Apps / Language / Kernel engine status` 且中文旧文案消失；打开选择窗口后弹层英文文本 55 条；`setLanguage("ja")` 后标题与页面全部切换为日文；切回中文恢复正常；`languageSelect.currentValue` 同步变化；QML warnings 为空 |
+| 语言持久化 | `build\i18n_test.py`（mock `load_settings`/`save_settings`，非 demo 后端调用 `setLanguage`） | PASS | 选择 `en` 写入 `{"language": "en"}`，再切 `ja` 更新为 `{"language": "ja"}`，实例 `language` 属性同步 |
+| 翻译键完整性 | 源码扫描（全部 `tr/trf/backend.i18n/self._t/i18n.tr` 调用） | PASS | EN / JA 缺失键 0，两表键集合一致；未使用的少量保留键不影响功能 |
+| 回归测试 | `catalog_test.py`、`app_rates_test.py`、`grouping_logic_test.py`、`related_logic_test.py`、`traffic_stats_test.py`、`related_backend_test.py`、`related_split_test.py`、`app_window_test.py`、`native_qml_select_test.py`、`native_browse_test.py`、`qt_full_picker_test.py`、`qt_interact_test.py`（0/1） | PASS | 全部退出码 0；中文默认下状态/提示断言保持通过；QML 日志 0 字节 |
+| 冻结 exe 实机切换 | `build\frozen_i18n_test.py`（`--demo --page 2`，外部真实鼠标点击设置页语言下拉框选择 English / 日本語 / 简体中文） | PASS | 窗口标题依次出现 `应用分流与断网` → `Split Routing & App Block` → `アプリ振り分けと遮断` → 中文；设置页、侧栏、引擎卡片、关于卡片即时切换；截图 `build\frozen_i18n_zh_settings.png`、`frozen_i18n_en_settings.png`、`frozen_i18n_ja_settings.png`；QML 日志增量 0，崩溃日志仅新增启动标记无 fatal |
+| 冻结 exe 回归 | `build\frozen_ui_test.py`（选择窗口 + 原生文件对话框选入 Chrome→取消） | PASS | 默认中文下全部流程通过，无 fatal / QML 日志 |
+| 宿主机部署实跑 | 替换三处 exe 并重启 GUI；`build\live_gui_check.py` 打开/取消选择窗口 | PASS | 新 GUI 进程存活，窗口正常，选择窗口/取消正常，规则文件与驱动保持不变；QML 日志无输出、崩溃日志无 fatal；`settings.json` 未改动（无 `language` 键时默认 `zh-CN`） |
+
+宿主机验证后状态（2026-12-19 11:45）：驱动保持 `64F3C30C8C3EA1AF`，`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；GUI 更新为 `B931363D82B8FE3A36307774A54CECE1510AD83837181ECE52E62531DE14D4B7`（174,895,381 字节），同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；旧 exe/状态备份 `backup\host-20261219-1143\`；`rules.json` 19 条分流 + `blocked_apps.json` 13 条断网合并 32 条，`RuleSetV1` 头 `ruleCount=0x20(32)`；好友包 `dist\NetPicker-friend-test.zip` 已重建（181,493,524 字节，SHA256 前缀 `BC4B083BA1DC51C3`，桌面副本更新）；README 三语言文档与使用说明/朋友安装指南已补充界面语言切换说明。
 
 ## 关键实现说明（影响可用性）
 

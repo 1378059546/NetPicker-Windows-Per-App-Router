@@ -20,6 +20,8 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+import netpicker_i18n as i18n
+
 try:
     import psutil
 except Exception:  # pragma: no cover - diagnostics path
@@ -95,14 +97,14 @@ def find_file(*candidates: str) -> str | None:
 def wfp_setup_path() -> str:
     p = find_file(os.path.join("tools", "rulectl", "wfp_setup.exe"), "wfp_setup.exe")
     if not p:
-        raise FileNotFoundError("找不到 wfp_setup.exe")
+        raise FileNotFoundError(i18n.tr("找不到 wfp_setup.exe"))
     return p
 
 
 def driver_sys_path() -> str:
     p = find_file(os.path.join("build", "poc0", "NetPickerWfp.sys"), "NetPickerWfp.sys")
     if not p:
-        raise FileNotFoundError("找不到 NetPickerWfp.sys")
+        raise FileNotFoundError(i18n.tr("找不到 NetPickerWfp.sys"))
     return p
 
 
@@ -264,7 +266,9 @@ def save_rules(rules: list[dict]) -> None:
 
 def push_rules(rules: list[dict]) -> None:
     if len(rules) > MAX_RULES:
-        raise ValueError(f"规则数量 {len(rules)} 超过驱动上限 {MAX_RULES}，请移除部分应用")
+        raise ValueError(i18n.tr(
+            "规则数量 {n} 超过驱动上限 {max}，请移除部分应用",
+            n=len(rules), max=MAX_RULES))
     rulectl._push_rules(rules)
 
 
@@ -858,7 +862,8 @@ def add_split_with_related(
     added: list[dict] = [main_rule]
     combined_now = len(merge_rules(out, blocked))
     if combined_now > MAX_RULES:
-        raise RuntimeError(f"规则数量超过驱动上限 {MAX_RULES}，请先移除部分断网或分流应用")
+        raise RuntimeError(i18n.tr(
+            "规则数量超过驱动上限 {max}，请先移除部分断网或分流应用", max=MAX_RULES))
 
     limit = RELATED_MAX if max_related is None else max(0, int(max_related))
     existing_keys = {_norm_key(r.get("app", "")) for r in out}
@@ -1343,7 +1348,7 @@ if os.name == "nt":
 
 
 class TrayIcon:
-    def __init__(self, emit) -> None:
+    def __init__(self, emit, language: str = i18n.DEFAULT_LANGUAGE) -> None:
         self._emit = emit
         self._thread = None
         self._hwnd = None
@@ -1352,7 +1357,19 @@ class TrayIcon:
         self._class_name = f"NetPickerQtTray_{os.getpid()}"
         self._icon = None
         self._nid = None
+        self._language = i18n.normalize_language(language)
         self.ok = False
+
+    def set_language(self, language: str) -> None:
+        self._language = i18n.normalize_language(language)
+        nid = self._nid
+        if nid is None:
+            return
+        try:
+            nid.szTip = i18n.tr("NetPicker · 应用分流与断网", self._language)
+            _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        except Exception:
+            pass
 
     def start(self) -> None:
         if os.name != "nt":
@@ -1383,7 +1400,7 @@ class TrayIcon:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = self._icon
-        nid.szTip = "NetPicker · 应用分流与断网"
+        nid.szTip = i18n.tr("NetPicker · 应用分流与断网", self._language)
         self._nid = nid
         self.ok = bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
 
@@ -1430,8 +1447,8 @@ class TrayIcon:
         menu = _user32.CreatePopupMenu()
         if not menu:
             return
-        _user32.AppendMenuW(menu, 0, ID_TRAY_SHOW, "显示主界面")
-        _user32.AppendMenuW(menu, 0, ID_TRAY_EXIT, "退出并释放规则")
+        _user32.AppendMenuW(menu, 0, ID_TRAY_SHOW, i18n.tr("显示主界面", self._language))
+        _user32.AppendMenuW(menu, 0, ID_TRAY_EXIT, i18n.tr("退出并释放规则", self._language))
         pt = wintypes.POINT()
         _user32.GetCursorPos(ctypes.byref(pt))
         _user32.SetForegroundWindow(hwnd)

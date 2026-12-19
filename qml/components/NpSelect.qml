@@ -10,6 +10,10 @@ Item {
     property var currentValue: undefined
     signal activated(var value)
 
+    function tr(s) {
+        return backend ? backend.i18n(s, backend.language) : s
+    }
+
     readonly property int currentIndex: {
         for (var i = 0; i < options.length; i++) {
             if (options[i].value === currentValue) return i
@@ -38,7 +42,7 @@ Item {
             spacing: 8
             Text {
                 Layout.fillWidth: true
-                text: root.currentText.length ? root.currentText : "请选择"
+                text: root.currentText.length ? root.currentText : tr("请选择")
                 color: root.currentText.length ? Theme.text : Theme.muted
                 font.family: Theme.font
                 font.pixelSize: 13
