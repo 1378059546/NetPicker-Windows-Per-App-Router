@@ -80,6 +80,14 @@ class NetPickerBackend(QObject):
         self._app_rates: dict = {}
         self._last_nic_io: dict = {}
         self._last_nic_ts = 0.0
+        # Cumulative per-NIC byte totals (persisted in traffic_stats.json).
+        self._nic_totals: dict = {}
+        self._traffic_save_ts = 0.0
+        if not self._demo:
+            try:
+                self._nic_totals = dict(core.load_traffic_stats().get("nics") or {})
+            except Exception:
+                self._nic_totals = {}
         self._driver_status: dict = {"ok": False, "rulesLoaded": 0, "packetsRewritten": 0,
                                      "packetsBlocked": 0, "bfeReady": 0}
         self._pushed_sig = None
@@ -266,11 +274,17 @@ class NetPickerBackend(QObject):
         rate = self._nic_rates.get(self._selected_ip, {"up": 0.0, "down": 0.0})
         app_hist = self._app_hist.get(self._chart_app, {"up": [], "down": []})
         app_rate = self._app_bytes.get(self._chart_app, {"up": 0.0, "down": 0.0})
+        sel = next((a for a in self._adapters if a.get("ip") == self._selected_ip), None)
+        sel_name = str(sel.get("name") or "") if sel else ""
+        tot = self._nic_totals.get(sel_name, {"up": 0, "down": 0})
         return {
             "nic": {
                 "ip": self._selected_ip,
+                "name": sel_name,
                 "up": float(rate.get("up", 0.0)),
                 "down": float(rate.get("down", 0.0)),
+                "totalUp": int(tot.get("up", 0) or 0),
+                "totalDown": int(tot.get("down", 0) or 0),
                 "upHist": list(hist.get("up", [])),
                 "downHist": list(hist.get("down", [])),
             },
@@ -1024,6 +1038,10 @@ class NetPickerBackend(QObject):
 
         def work():
             try:
+                self._save_traffic()
+            except Exception:
+                pass
+            try:
                 with self._ops_lock:
                     core.clear_driver_rules()
                     self._active = False
@@ -1044,6 +1062,10 @@ class NetPickerBackend(QObject):
     def finalize_exit(self) -> None:
         try:
             self._exiting = True
+            try:
+                self._save_traffic()
+            except Exception:
+                pass
             self._watchdog_stop.set()
             self._watchdog_wake.set()
             if self._tray is not None:
@@ -1096,6 +1118,7 @@ class NetPickerBackend(QObject):
             return
         now = time.time()
         rates = {}
+        dirty = False
         for a in self._adapters:
             name = str(a.get("name") or "")
             ip = str(a.get("ip") or "")
@@ -1111,17 +1134,52 @@ class NetPickerBackend(QObject):
             up = down = 0.0
             if prev:
                 dt = max(0.001, now - prev["ts"])
-                up = max(0.0, (io.bytes_sent - prev["sent"]) / dt)
-                down = max(0.0, (io.bytes_recv - prev["recv"]) / dt)
+                d_sent = max(0, io.bytes_sent - prev["sent"])
+                d_recv = max(0, io.bytes_recv - prev["recv"])
+                up = d_sent / dt
+                down = d_recv / dt
+                if d_sent or d_recv:
+                    tot = self._nic_totals.setdefault(name, {"up": 0, "down": 0})
+                    tot["up"] = int(tot.get("up", 0)) + int(d_sent)
+                    tot["down"] = int(tot.get("down", 0)) + int(d_recv)
+                    dirty = True
             self._last_nic_io[name] = {"sent": io.bytes_sent, "recv": io.bytes_recv, "ts": now}
-            rates[ip] = {"up": up, "down": down, "total": io.bytes_sent + io.bytes_recv}
+            tot = self._nic_totals.get(name) or {"up": 0, "down": 0}
+            rates[ip] = {"up": up, "down": down, "total": io.bytes_sent + io.bytes_recv,
+                         "totalUp": int(tot.get("up", 0)), "totalDown": int(tot.get("down", 0))}
             hist = self._nic_hist.setdefault(ip, {"up": deque(maxlen=60), "down": deque(maxlen=60)})
             hist["up"].append(up)
             hist["down"].append(down)
+        if dirty and now - self._traffic_save_ts >= 5.0 and not self._demo:
+            self._save_traffic()
         if rates:
             self._nic_rates = rates
             self.nicRatesChanged.emit()
             self.trafficChanged.emit()
+
+    def _save_traffic(self) -> None:
+        if self._demo:
+            return
+        try:
+            core.save_traffic_stats({"nics": dict(self._nic_totals)})
+            self._traffic_save_ts = time.time()
+        except Exception as e:
+            self._log_error("save_traffic_stats", e)
+
+    @Slot()
+    def resetTrafficStats(self) -> None:
+        """Zero the cumulative per-NIC counters (does not touch live rates/rules)."""
+        try:
+            self._nic_totals = {}
+            if not self._demo:
+                core.save_traffic_stats({"nics": {}})
+                self._traffic_save_ts = time.time()
+            self.trafficChanged.emit()
+            self.nicRatesChanged.emit()
+            self._toast("已重置累计流量统计", "success")
+        except Exception as e:
+            self._log_error("reset_traffic_stats", e)
+            self._toast(f"重置流量统计失败: {e}", "error")
 
     def _tick(self) -> None:
         if self._exiting:
@@ -1405,6 +1463,10 @@ class NetPickerBackend(QObject):
         ]
         up_hist = [max(0.0, 110000 + 70000 * math.sin(i / 5.0) + random.uniform(-16000, 16000)) for i in range(46)]
         down_hist = [max(0.0, 1900000 + 900000 * math.sin(i / 7.0 + 1.2) + random.uniform(-220000, 220000)) for i in range(46)]
+        self._nic_totals = {
+            "以太网 2": {"up": 1482000000, "down": 9360000000},
+            "以太网": {"up": 421000000, "down": 2130000000},
+        }
         self._nic_rates = {"10.77.0.2": {"up": 184320.0, "down": 2359296.0, "total": 0}}
         self._nic_hist = {"10.77.0.2": {"up": deque(up_hist, maxlen=60), "down": deque(down_hist, maxlen=60)}}
         self._app_hist = {}

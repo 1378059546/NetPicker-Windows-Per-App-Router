@@ -264,6 +264,18 @@ Rule {
 > 已在分流里的关联程序同样加入断网（断网优先，解锁后分流恢复）；SplitPage 显示“关联”标记、
 > “随 <主程序> 加入”与分组排序；计数改为“分流/断网应用数（主程序）”+“含 N 个关联”，规则上限
 > 仍为 32 条（不足时优先保障主程序并提示）。
+>
+> 进度（2026-12-19，关联行默认折叠 + 网卡累计流量）：SplitPage / BlockPage 引入 `qml/Grouping.js`，
+> 关联进程默认折叠到主程序行下，主程序行显示“N 关联”胶囊与展开/收起箭头，按主程序路径独立展开
+> （展开状态不持久化；无主程序的孤儿关联行仍单独显示）；`netpicker_core` 新增
+> `load_traffic_stats` / `save_traffic_stats`（`C:\ProgramData\NetPicker\traffic_stats.json`），
+> `NetPickerBackend._sample_nics` 按网卡别名累加 psutil `net_io_counters` 字节增量并每 5 秒/退出落盘，
+> `traffic.nic` 暴露 `totalUp/totalDown`，新增 `resetTrafficStats` 槽清空全部累计值（不影响实时速率、
+> 连接和规则）；SplitPage“目标网卡”卡片底部新增“累计 ↑/↓ + 重置”行。冻结 exe SHA256 前缀
+> `9CB96F15ABAD59A4`（174,862,225 字节），已部署到 `dist\NetPicker-v2`、`dist\NetPickerWFP` 与
+> `build\friend_pkg\NetPicker`。测试：`build\grouping_logic_test.py`、`build\traffic_stats_test.py`、
+> `build\qt_interact_test.py`（真实鼠标点击展开/收起/重置）PASS；冻结 exe `--demo --page 0/1 --screenshot`
+> 截图正常且无 QML 日志。
 
 ---
 

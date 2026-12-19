@@ -264,6 +264,20 @@
 
 宿主机部署后状态（2026-12-18 11:42）：`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；驱动 `64F3C30C8C3EA1AF` 与 Qt GUI `BDD4E17B46F669F6` 已部署到两个 dist 目录（旧文件备份 `backup\host-20261218-1124\`）；`rules.json` 4 条 strict 分流规则保持不变，另有 4 条断网规则（Adobe 后台服务，界面操作写入 `blocked_apps.json`），合并后 8 条规则已下发（`RuleSetV1.ruleCount=8`），界面显示“分流应用 4 / 断网应用 4 / 生效规则 8/32”；无崩溃/QML 日志；宿主机网卡/路由/防火墙配置未改动。
 
+### 关联行默认折叠与网卡累计流量（2026-12-19，Qt GUI）
+
+改动：`qml/Grouping.js`（`collapse` / `toggle`，按规范化主程序路径折叠关联行并统计 `relatedCount`，孤儿关联行保留）；`SplitPage.qml` / `BlockPage.qml` 主程序行新增“N 关联”胶囊，点击展开/收起本组关联程序，关联子行带左侧连接线；`SplitPage.qml` “目标网卡”卡片底部新增“累计 ↑/↓ + 重置”行；`netpicker_core.py` 新增 `TRAFFIC_PATH`、`load_traffic_stats`、`save_traffic_stats`；`netpicker_qt.py` 按网卡累计 psutil 字节增量、每 5 秒及退出落盘，`traffic.nic` 增加 `totalUp/totalDown`，新增 `resetTrafficStats` 槽（清空全部网卡累计值并落盘）。
+
+| 场景 | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 折叠分组逻辑 | `build\grouping_logic_test.py`（QJSEngine 直接加载 `Grouping.js`） | PASS | 默认仅主程序+孤儿关联行；每主程序独立展开；路径大小写/斜杠规范化；无关联主程序忽略展开标记；`toggle` 不修改原 map；空/缺失输入不抛错 |
+| 累计流量后端 | `build\traffic_stats_test.py`（临时状态目录 + 模拟 psutil 计数器） | PASS | 首采样只建基线不计数；后续增量按要求累加到对应网卡；5 秒节流落盘；重置清空内存与磁盘且之后继续正常计数；重载恢复；demo 种子累计值可重置且不写盘；损坏/缺失 JSON 容错 |
+| 真实鼠标交互 | `build\qt_interact_test.py`（SplitPage/BlockPage，QtTest 点击胶囊、重置按钮） | PASS | 点击前仅主程序可见；点击胶囊后 `expanded` 置 True 并显示关联子行；点击“重置”后 `totalUp/totalDown` 1482000000/9360000000 → 0/0；再次点击胶囊收起；全流程 `%TEMP%\netpicker-qml.log` 无输出 |
+| 冻结 exe 截图 | 依次运行 `--demo --page 0 --screenshot`、`--demo --page 1 --screenshot` | PASS | SplitPage 默认折叠且显示累计流量/重置按钮；BlockPage 默认折叠（Thunder 显示“2 关联”）；进程退出码 0；无 QML 警告/崩溃 |
+| 宿主机部署实跑 | 替换 `dist\NetPicker-v2\NetPicker.exe` 等三处并重启 GUI（旧文件备份 `backup\host-20261219-0915\`） | PASS | 窗口在副屏正常显示；SplitPage 实机显示累计流量并按流量增长（`traffic_stats.json` 自动更新）；`RuleSetV1.ruleCount=17`、`rulesLoaded=1`；无新 QML/崩溃日志 |
+
+宿主机验证后状态（2026-12-19 09:15）：驱动保持 `64F3C30C8C3EA1AF`，GUI 更新为 `9CB96F15ABAD59A4`（174,862,225 字节）并同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；`rules.json` 4 条分流 + `blocked_apps.json` 13 条断网合并 17 条已下发；两默认路由（USB ifIndex 25 / 以太网 ifIndex 12）、三张网卡、防火墙三配置保持启用、外网访问 200；旧版文件与状态已备份。
+
 ## 关键实现说明（影响可用性）
 
 - `ALE_BIND_REDIRECT` 需要 **可写层数据**：使用 `FwpsAcquireClassifyHandle0` + `FwpsAcquireWritableLayerDataPointer0` + `FwpsApplyModifiedLayerData0`。直接写 `LayerData` 不生效（已修复）。

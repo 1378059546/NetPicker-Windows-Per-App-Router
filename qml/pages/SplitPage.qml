@@ -2,13 +2,18 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "../Theme.js" as Theme
+import "../Grouping.js" as Grouping
 import "../components"
 
 Item {
     id: page
+    objectName: "splitPage"
 
     property var st: backend.state
     readonly property var counts: st.counts || ({ split: 0, blocked: 0, effective: 0, strict: 0, compat: 0, max: 32 })
+    // Groups whose related helper rows are expanded (collapsed by default).
+    property var expanded: ({})
+    readonly property var splitView: Grouping.collapse(backend.splitRules || [], page.expanded)
     readonly property var sel: {
         var list = backend.adapters || []
         for (var i = 0; i < list.length; i++) {
@@ -22,6 +27,15 @@ Item {
         if (bps < 1024) return bps.toFixed(0) + " B/s"
         if (bps < 1048576) return (bps / 1024).toFixed(1) + " KB/s"
         return (bps / 1048576).toFixed(2) + " MB/s"
+    }
+
+    function fmtBytes(n) {
+        n = Math.max(0, Number(n) || 0)
+        if (n < 1024) return n.toFixed(0) + " B"
+        if (n < 1048576) return (n / 1024).toFixed(1) + " KB"
+        if (n < 1073741824) return (n / 1048576).toFixed(2) + " MB"
+        if (n < 1099511627776) return (n / 1073741824).toFixed(2) + " GB"
+        return (n / 1099511627776).toFixed(2) + " TB"
     }
 
     ColumnLayout {
@@ -88,7 +102,7 @@ Item {
                     id: rulesCard
                     anchors.fill: parent
                     title: "已绑定应用"
-                    subtitle: "把 .exe 或 .lnk 文件拖到此区域，即可绑定到当前目标网卡（自动包含关联进程）"
+                    subtitle: "拖入 .exe / .lnk 即可绑定到目标网卡；关联进程默认收起，点「N 关联」展开"
                     icon: "\uE8AB"
                     iconColor: Theme.accent
 
@@ -99,7 +113,7 @@ Item {
                         clip: true
                         spacing: 8
                         visible: count > 0
-                        model: backend.splitRules
+                        model: page.splitView
                         boundsBehavior: Flickable.StopAtBounds
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
@@ -112,12 +126,24 @@ Item {
                             border.width: 1
                             border.color: rowHover.hovered ? Theme.borderHi : Theme.border
 
+                            readonly property bool childRow: modelData.isChild === true
                             readonly property var rate: {
                                 var m = backend.appRates || ({})
                                 return m[modelData.app] || ({ up: 0, down: 0 })
                             }
 
                             HoverHandler { id: rowHover }
+
+                            Rectangle {
+                                visible: rowItem.childRow
+                                anchors.left: parent.left
+                                anchors.leftMargin: 5
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 2
+                                height: parent.height - 22
+                                radius: 1
+                                color: Theme.rgba(Theme.accent, 0.5)
+                            }
 
                             RowLayout {
                                 anchors.fill: parent
@@ -171,15 +197,59 @@ Item {
                                             tone: Theme.red
                                         }
                                     }
-                                    Text {
-                                        text: modelData.related
-                                              ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.app)
-                                              : modelData.app
-                                        color: Theme.muted
-                                        font.family: Theme.font
-                                        font.pixelSize: 11
-                                        elide: Text.ElideMiddle
+                                    RowLayout {
                                         Layout.fillWidth: true
+                                        spacing: 4
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.related
+                                                  ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.app)
+                                                  : modelData.app
+                                            color: Theme.muted
+                                            font.family: Theme.font
+                                            font.pixelSize: 11
+                                            elide: Text.ElideMiddle
+                                        }
+                                        Rectangle {
+                                            id: splitExpandPill
+                                            objectName: "npExpandPill"
+                                            visible: modelData.relatedCount > 0
+                                            implicitWidth: splitExpandRow.implicitWidth + 10
+                                            implicitHeight: 18
+                                            radius: 5
+                                            color: splitExpandHover.hovered ? Theme.rgba(Theme.accent, 0.28)
+                                                                            : Theme.rgba(Theme.accent, 0.16)
+                                            border.width: 1
+                                            border.color: Theme.rgba(Theme.accent, 0.34)
+                                            RowLayout {
+                                                id: splitExpandRow
+                                                anchors.centerIn: parent
+                                                spacing: 2
+                                                Text {
+                                                    text: modelData.relatedCount + " 关联"
+                                                    color: Theme.accentHi
+                                                    font.family: Theme.font
+                                                    font.pixelSize: 10
+                                                    font.weight: Font.Medium
+                                                }
+                                                Text {
+                                                    text: modelData.expanded ? "\uE70E" : "\uE70D"
+                                                    color: Theme.accentHi
+                                                    font.family: Theme.iconFont
+                                                    font.pixelSize: 8
+                                                }
+                                            }
+                                            HoverHandler { id: splitExpandHover; cursorShape: Qt.PointingHandCursor }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: page.expanded = Grouping.toggle(page.expanded, modelData._key)
+                                            }
+                                            ToolTip.visible: splitExpandHover.hovered
+                                            ToolTip.delay: 350
+                                            ToolTip.text: modelData.expanded
+                                                          ? "收起关联程序"
+                                                          : ("查看全部 " + modelData.relatedCount + " 个关联程序")
+                                        }
                                     }
                                 }
 
@@ -420,6 +490,59 @@ Item {
                         downData: backend.traffic.nic.downHist
                         upColor: Theme.accent
                         downColor: Theme.green
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 2
+                        implicitHeight: 36
+                        radius: 9
+                        color: Theme.row
+                        border.width: 1
+                        border.color: Theme.border
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 4
+                            spacing: 5
+                            Text {
+                                text: "累计"
+                                color: Theme.muted
+                                font.family: Theme.font
+                                font.pixelSize: 11
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "↑ " + page.fmtBytes(backend.traffic.nic.totalUp)
+                                color: Theme.accentHi
+                                font.family: Theme.font
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "↓ " + page.fmtBytes(backend.traffic.nic.totalDown)
+                                color: Theme.green
+                                font.family: Theme.font
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+                            NpButton {
+                                objectName: "npResetTraffic"
+                                variant: "ghost"
+                                glyph: "\uE72C"
+                                text: "重置"
+                                fontSize: 11
+                                implicitHeight: 26
+                                onClicked: backend.resetTrafficStats()
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: "清零累计流量统计（不影响实时速率与规则）"
+                            }
+                        }
                     }
                 }
 

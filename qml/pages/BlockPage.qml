@@ -2,12 +2,17 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "../Theme.js" as Theme
+import "../Grouping.js" as Grouping
 import "../components"
 
 Item {
     id: page
+    objectName: "blockPage"
     property var st: backend.state
     readonly property var counts: st.counts || ({ split: 0, splitRelated: 0, blocked: 0, blockedRelated: 0, effective: 0, strict: 0, compat: 0, max: 32 })
+    // Groups whose related helper rows are expanded (collapsed by default).
+    property var expanded: ({})
+    readonly property var blockedView: Grouping.collapse(backend.blockedApps || [], page.expanded)
     property string query: ""
 
     readonly property var runningFiltered: {
@@ -260,7 +265,7 @@ Item {
                     id: rightCard
                     anchors.fill: parent
                     title: "已断网应用"
-                    subtitle: "已包含关联进程，全部网络访问被内核阻断；拖回左侧恢复"
+                    subtitle: "默认收起关联进程，点「N 关联」展开；拖回左侧即可恢复"
                     icon: "\uE72E"
                     iconColor: Theme.red
 
@@ -290,7 +295,7 @@ Item {
                         Layout.fillHeight: true
                         clip: true
                         spacing: 6
-                        model: backend.blockedApps
+                        model: page.blockedView
                         boundsBehavior: Flickable.StopAtBounds
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
@@ -303,6 +308,8 @@ Item {
                             border.width: 1
                             border.color: blockedHover.hovered || blockDragArea.drag.active
                                           ? Theme.rgba(Theme.red, 0.55) : Theme.rgba(Theme.red, 0.22)
+
+                            readonly property bool childRow: modelData.isChild === true
 
                             HoverHandler { id: blockedHover }
 
@@ -328,6 +335,17 @@ Item {
                                     blockDragProxy.x = 0
                                     blockDragProxy.y = 0
                                 }
+                            }
+
+                            Rectangle {
+                                visible: blockedRow.childRow
+                                anchors.left: parent.left
+                                anchors.leftMargin: 4
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 2
+                                height: parent.height - 20
+                                radius: 1
+                                color: Theme.rgba(Theme.accent, 0.5)
                             }
 
                             RowLayout {
@@ -381,15 +399,59 @@ Item {
                                             }
                                         }
                                     }
-                                    Text {
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        text: modelData.related
-                                              ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.path)
-                                              : modelData.path
-                                        color: Theme.muted
-                                        font.family: Theme.font
-                                        font.pixelSize: 11
-                                        elide: Text.ElideMiddle
+                                        spacing: 4
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.related
+                                                  ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.path)
+                                                  : modelData.path
+                                            color: Theme.muted
+                                            font.family: Theme.font
+                                            font.pixelSize: 11
+                                            elide: Text.ElideMiddle
+                                        }
+                                        Rectangle {
+                                            id: blockExpandPill
+                                            objectName: "npExpandPill"
+                                            visible: modelData.relatedCount > 0
+                                            implicitWidth: blockExpandRow.implicitWidth + 10
+                                            implicitHeight: 18
+                                            radius: 5
+                                            color: blockExpandHover.hovered ? Theme.rgba(Theme.accent, 0.28)
+                                                                            : Theme.rgba(Theme.accent, 0.16)
+                                            border.width: 1
+                                            border.color: Theme.rgba(Theme.accent, 0.34)
+                                            RowLayout {
+                                                id: blockExpandRow
+                                                anchors.centerIn: parent
+                                                spacing: 2
+                                                Text {
+                                                    text: modelData.relatedCount + " 关联"
+                                                    color: Theme.accentHi
+                                                    font.family: Theme.font
+                                                    font.pixelSize: 10
+                                                    font.weight: Font.Medium
+                                                }
+                                                Text {
+                                                    text: modelData.expanded ? "\uE70E" : "\uE70D"
+                                                    color: Theme.accentHi
+                                                    font.family: Theme.iconFont
+                                                    font.pixelSize: 8
+                                                }
+                                            }
+                                            HoverHandler { id: blockExpandHover; cursorShape: Qt.PointingHandCursor }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: page.expanded = Grouping.toggle(page.expanded, modelData._key)
+                                            }
+                                            ToolTip.visible: blockExpandHover.hovered
+                                            ToolTip.delay: 350
+                                            ToolTip.text: modelData.expanded
+                                                          ? "收起关联程序"
+                                                          : ("查看全部 " + modelData.relatedCount + " 个关联程序")
+                                        }
                                     }
                                 }
                                 NpButton {

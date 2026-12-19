@@ -52,6 +52,7 @@ AGENT_SVC = "NetPickerWfpAgent"
 AUTOSTART_TASK = "NetPickerAutostart"
 SETTINGS_PATH = os.path.join(rulectl.STATE_DIR, "settings.json")
 BLOCKED_PATH = os.path.join(rulectl.STATE_DIR, "blocked_apps.json")
+TRAFFIC_PATH = os.path.join(rulectl.STATE_DIR, "traffic_stats.json")
 WATCHDOG_INTERVAL = 0.18
 MAX_RULES = int(getattr(rulectl, "MAX_RULES", 64))
 
@@ -491,6 +492,52 @@ def save_blocked(entries: list[dict]) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"version": 1, "apps": clean}, f, ensure_ascii=False, indent=2)
         os.replace(tmp, BLOCKED_PATH)
+
+
+def load_traffic_stats() -> dict:
+    """Cumulative per-NIC byte counters (keyed by interface alias)."""
+    with rulectl.state_lock():
+        try:
+            with open(TRAFFIC_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {"nics": {}}
+    raw = data.get("nics", {}) if isinstance(data, dict) else {}
+    nics: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for name, v in raw.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                up = max(0, int(v.get("up", 0) or 0))
+                down = max(0, int(v.get("down", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if up or down:
+                nics[str(name)] = {"up": up, "down": down}
+    return {"nics": nics}
+
+
+def save_traffic_stats(stats: dict) -> None:
+    raw = stats.get("nics", {}) if isinstance(stats, dict) else {}
+    clean: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for name, v in raw.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                up = max(0, int(v.get("up", 0) or 0))
+                down = max(0, int(v.get("down", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if up or down:
+                clean[str(name)] = {"up": up, "down": down}
+    with rulectl.state_lock():
+        os.makedirs(rulectl.STATE_DIR, exist_ok=True)
+        tmp = TRAFFIC_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "nics": clean}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, TRAFFIC_PATH)
 
 
 def make_block_rule(app: str) -> dict:
