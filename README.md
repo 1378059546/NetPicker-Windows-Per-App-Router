@@ -1,109 +1,307 @@
-# NetPicker — 多网卡应用启动器
+# NetPicker
 
-把任意应用图标**拖拽**到网卡卡片上，点击图标即通过 [ForceBindIP](https://r1ch.net/projects/forcebindip) 以该网卡的 IP 启动应用，让它的流量走指定网卡上网。
+**简体中文** | [English](README.en.md) | [日本語](README.ja.md)
 
-![流量监控](docs/screenshot-monitor.png)
+Windows 平台基于 **WFP（Windows Filtering Platform）内核驱动** 的按应用分流与断网工具：为不同应用指定出口网卡，规则在内核层生效；目标网卡不可用时 fail-closed 直接阻断，绝不回落到默认网卡。界面使用 PySide6 + Qt Quick（FluentWinUI3 深色主题）。
 
-> 上图：点击「以太网 2」卡片筛选出该线路上的应用；`msedge.exe` 绑定的却是 vEthernet，被实时判定为「走错线」并置顶告警。
+> 当前为 **测试签名版**：驱动未经过 Microsoft 正式签名/WHQL，仅适合个人或内部测试机器使用；安装前需要关闭 Secure Boot 并开启 Windows 测试模式。详见[安全说明与已知限制](#安全说明与已知限制)。
 
+## 目录
 
-## 选型理由
+- [功能亮点](#功能亮点)
+- [界面预览](#界面预览)
+- [快速开始](#快速开始)
+- [使用指南](#使用指南)
+- [环境配置与源码运行](#环境配置与源码运行)
+- [构建与打包](#构建与打包)
+- [目录结构](#目录结构)
+- [常见问题](#常见问题)
+- [安全说明与已知限制](#安全说明与已知限制)
+- [相关文档](#相关文档)
+- [许可证](#许可证)
 
-本机工具链探测结果：
+## 功能亮点
 
-| 方案 | 状态 | 结论 |
-| --- | --- | --- |
-| C# .NET (WPF/WinForms) | 未检测到 dotnet SDK | ❌ 无法编译 |
-| Node.js / Rust | 可用 | 拖拽原生文件与进程注入封装成本高 |
-| **Python 3.12 + tkinterdnd2** | `C:\Python312` 已装齐 tkinter 8.6、tkinterdnd2 0.7.0、psutil、pywin32、pillow | ✅ **采用** |
+- **内核级按应用分流**：WFP `ALE_BIND_REDIRECT` + `ALE_CONNECT_REDIRECT` + `ALE_AUTH_CONNECT` 阻断 + 出站守卫；不依赖代理、回环转发或常驻监控。UDP 绑定改写与 TCP 连接改写均在内核完成。
+- **内核级应用断网**：零目标 strict 规则配合 `FwpsFlowAbort0`，既阻断新连接，也立即中止已建立的 TCP/UDP 连接。
+- **Fail-closed 不回退**：目标网卡掉线、禁用、缺少对应地址族或新流程本地地址不匹配时只阻断绑定应用，绝不回落到默认网卡；未绑定应用不受影响。
+- **关联进程自动打包**：绑定或断网主程序时自动扫描安装目录中的更新器、辅助程序等关联 exe（最多 8 个）；列表默认折叠为“N 关联”，支持整组切换模式/改绑/恢复，也可单独操作某个关联行。
+- **应用选择窗口**：左侧列出本机已安装应用（解析开始菜单/桌面快捷方式）与运行中应用，支持搜索、全部/运行中/已安装筛选和多选；右侧显示已选列表；支持 Windows 系统原生文件选择窗口手动添加任意 `.exe`/`.lnk`。
+- **按目标网卡过滤列表**：分流列表只显示绑定到当前所选目标网卡的应用；其他网卡的应用隐藏并提示数量，切换网卡不会改动已有绑定。
+- **实时监控**：逐应用上下行速率（管理员权限下的 TCP ESTATS）、网卡实时速率/近 60 秒曲线、按网卡累计流量（可重置，跨重启保存）、活跃连接列表。
+- **托盘与自启**：单实例、规则持久化并自动加载；退出释放驱动规则但保留配置；支持关闭到托盘驻留与高权限开机自启任务。
+- **规则预算**：分流与断网共享最多 32 条内核规则，关联进程同样占用名额。
 
-选择 Python + tkinter 的原因：
+## 界面预览
 
-- 旧项目 `ForceBindIP-GUI` 已验证 tkinterdnd2 的资源管理器拖拽在本机可用；
-- pywin32 提供 COM 解析 `.lnk` 与 `ExtractIconEx` 提取 exe 图标，零额外编译；
-- psutil + PowerShell `Get-NetAdapter` 组合可拿到网卡 GUID（稳定标识）、友好名称、IPv4 与连接状态；
-- 开发态单入口 `main.py` 直接运行，无需构建步骤。
+![应用分流](docs/images/screenshot-split.png)
 
-## 运行方式
+*应用分流：列表只显示当前目标网卡的应用，“添加应用”位于列表卡片标题栏；关联进程默认收起为“N 关联”。*
 
-- 双击 `run.bat`（无控制台窗口），或
-- `C:\Python312\python.exe main.py`
+![添加应用](docs/images/screenshot-picker.png)
 
-依赖（本机均已安装）：`tkinterdnd2`、`psutil`、`pywin32`、`pillow`。
+*添加应用：搜索/筛选/多选本机应用，右侧确认已选列表，可调用系统原生文件选择窗口。*
 
-## 使用
+![应用断网](docs/images/screenshot-block.png)
 
-1. 启动后自动枚举所有有 IPv4 的网卡，已连接的排在前面；
-2. 从资源管理器把 `.exe` 或 `.lnk` 拖到某张网卡卡片上（或点卡片右下角 ＋）；
-3. 点击卡片上的应用图标 → 以该网卡当前 IP 经 ForceBindIP 启动（自动按 PE 头选 32/64 位版 ForceBindIP，`.lnk` 自动解析出真实 exe 与参数）；
-4. 右键图标可移除 / 打开文件位置；绑定关系存于 `%APPDATA%\NetPicker\config.json`，按网卡 GUID 为主键、按名称回退匹配。
+*应用断网：从运行中应用拖入右侧，或使用“选择应用”/“手动选择”添加程序。*
 
-## 流量监控（实时查看每个应用走哪条线）
+## 快速开始
 
-点击右上角 **流量监控** 切换视图。采样只在监控视图打开时运行，切回启动器即停止（平时不占 CPU）。
+### 系统要求
 
-- **网卡速率卡**：每张网卡显示实时下行/上行、本会话累计、连接数与 60 秒走势；右上角徽标区分**有线 / Wi-Fi / USB / 虚拟**。
-  - **点击卡片**：只看这条线的应用。点**默认线路**（卡片上带「默认路由」标记）→ 显示绑定到它的应用 **+ 全部未绑定应用**（未绑定天然走默认线）；点**非默认线路**（如 USB）→ 默认只显示绑定到它的应用，未绑定但确有连接走在它上面的会被折叠，用橙色提示「⚠ 另有 N 个未绑定应用有连接走这条线 ▸ 展开」。再次点击卡片或点「✕」取消筛选；顶部统计同步显示「筛选 14 / 共 37 个应用」。
-- **应用列表**：列出本机所有有网络活动的进程，显示归属线路、实时速率、会话累计、TCP/UDP 连接数、风险状态。
-  - **左键**：打开连接明细。
-  - **右键**：直接改绑网卡（列出所有网卡，当前绑定打 ✓，可「取消绑定」走默认线路）、查看明细、打开文件位置、复制连接信息。改绑会立即写入配置并同步启动器卡片，无需回启动器重新拖拽。
-- **风险状态**（核心：判断"流量是否走错线"）：
+- Windows 10 22H2 / Windows 11（64 位；已在 Windows 10 22H2 VM 与 Windows 11 宿主机验证）
+- 具有管理员权限的账户
+- **Secure Boot 已关闭**（测试签名驱动限制）
+- **Windows 测试模式（testsigning）已开启**（安装脚本会处理，需要重启）
+- 若开启 BitLocker/设备加密，请先备份恢复密钥或暂停保护
+- 最终用户只需分发包中的 `NetPicker.exe`，无需安装 Python 或运行库
 
-  | 状态 | 含义 |
-  | --- | --- |
-  | 正常（实心绿） | 该应用全部连接的本地 IP 都属于绑定的网卡 |
-  | 走错线（红） | 绑定了 A 网卡，却有连接从 B 网卡出口且**有真实流量**，页面顶部同时出现红色横幅 |
-  | 疑似走错线（橙） | 存在其他网卡出口的连接，但当前没有字节流动（或权限不足无法确认流量） |
-  | 仅 UDP · 无法验证（空心黄） | 只有 UDP 流量，Windows 不提供按进程的 UDP 字节统计，无法确认 |
-  | 网卡无 IPv4 / 无法验证（空心黄） | 绑定网卡当前没有地址，或非管理员导致流量级验证不可用 |
-  | 未绑定·非默认线（橙实心） | 未绑定任何网卡，但有连接走的是**非默认**线路（典型：老连接留在了 USB 上）。同一行的线路徽标会同步显示「未绑定·走了{网卡}」，两者口径永远一致 |
-  | 默认线路（空心灰） | 未绑定任何网卡，按系统默认路由走 |
-  | 最近有活动（空心灰） | 20 秒内有过连接、当前已断开（避免短连接应用一闪而过） |
-  | 未运行（灰） | 已绑定但当前没有任何网络活动 |
+### 安装测试版
 
-- **为什么同一个应用会同时出现在两条线路上**：Windows 只在 `connect()` 那一刻按路由表选出口，连上之后即使路由变化（换线、插拔、度量调整）**也不会改道**，直到这条连接断开重连。所以一个应用完全可能旧连接还在 USB、新连接已经走有线，两条线都有数据是对的。线路徽标与风险列按"这条连接实际走哪张网卡"的事实呈现，不猜意图。
+1. 获取测试版分发包（例如 `NetPicker-friend-test.zip`），**完整解压**到固定目录（如 `D:\NetPicker`），不要只复制 `NetPicker.exe`。包内包含 `NetPicker.exe`、`tools\rulectl\wfp_setup.exe`、`build\poc0\NetPickerWfp.sys`、`NetPickerWfp.inf`、测试证书及安装/卸载脚本。
+2. 双击 `1-安装测试版.cmd`，在 UAC 提示中点击“是”。脚本会：
+   - 检查 Secure Boot 是否已关闭，未关闭时提示先进入 BIOS/UEFI 关闭；
+   - 将测试证书导入“本地计算机\受信任的根证书颁发机构”和“受信任的发布者”；
+   - 执行 `bcdedit /set testsigning on` 开启测试模式，并提示立即或稍后重启；
+   - 重启后再次双击 `1-安装测试版.cmd`：注册并启动内核驱动服务 `NetPickerWfpPoc0` 和过滤服务 `NetPickerWfpAgent`，随后启动 `NetPicker.exe`。
+3. 桌面右下角出现“测试模式”水印属于正常现象。安装完成后不要重新开启 Secure Boot，否则驱动无法加载。
+4. NetPicker 启动时会自动请求管理员权限；同一时间只允许运行一个实例，重复启动会激活已有窗口。
 
-- 点击任意应用行可查看**连接明细**：本地 IP:端口 → 远端 IP:端口、协议、所属网卡、收发字节。
-- 以管理员身份运行可启用连接级字节统计（TCP ESTATS）；非管理员仍能检测"走错线"（靠连接本地 IP 归属），但每应用速率显示 `—`，界面会明确提示降级。
+### 卸载与恢复
 
-### 监控的能/不能（诚实说明）
+双击 `2-卸载恢复.cmd`，按提示关闭 NetPicker、删除驱动与过滤服务、移除测试证书并关闭测试模式（通常需要重启）；重启后按需进入 BIOS 重新开启 Secure Boot。
 
-- **能**：按连接判断出口网卡（准确）、TCP 连接的收发字节、每网卡实时速率（系统计数器，绝对准确）、默认线路判定。
-- **不能**：UDP 无按进程字节统计（只统计端点归属）；存活短于 1 秒且不再出现的连接可能只体现在网卡级总量；IPv6 连接不参与绑定语义（ForceBindIP 只绑 IPv4）。会话累计从监控启动/连接建立起算，不是应用历史总量。
+### 手动检查驱动/服务（可选）
 
-## 文件结构
+若只是替换新版 `NetPicker.exe`，保留原有驱动和服务，退出旧 GUI 后替换并重新启动即可。以管理员身份执行：
 
+```powershell
+sc.exe query NetPickerWfpPoc0
+sc.exe query NetPickerWfpAgent
 ```
+
+若驱动或服务尚未安装，请先按[安装测试版](#安装测试版)完成，或参考 [`docs/wfp-poc0-build.md`](docs/wfp-poc0-build.md)。
+
+## 使用指南
+
+### 应用分流
+
+1. **选择目标网卡**：在右侧“目标网卡”卡片顶部下拉选择出口网卡（USB / 有线 / Wi-Fi 等），点击刷新按钮可重新枚举网卡。卡片下方显示网卡状态、实时速率、近 60 秒曲线及累计上下行流量；点击“重置”可清零全部网卡的累计统计（不影响实时速率、连接与规则）。
+2. **添加应用**：
+   - 点击“已绑定应用”列表卡片标题栏右侧的“添加应用”按钮（位于列表正上方）；
+   - 或者直接把 `.exe` / `.lnk` 从资源管理器拖到列表区域。
+   - 选择窗口左侧列出本机应用：已安装应用来自开始菜单/桌面快捷方式解析，并与当前运行中的应用合并；支持搜索以及“全部 / 运行中 / 已安装”筛选，点击即可多选；右侧“已选应用”可在确认前逐个移除。窗口顶部显示当前目标网卡。
+   - 点击“浏览文件…”打开 Windows 系统原生文件选择窗口添加列表中没有的程序；点击“确定绑定”后立即绑定到当前目标网卡并返回分流页。`.lnk` 会自动解析为真实 `.exe` 路径。
+3. **列表按当前网卡过滤**：左侧“已绑定应用”只显示绑定到当前所选目标网卡的应用；绑定在其他网卡的应用会隐藏，并在卡片副标题、底部提示条或空状态中显示隐藏数量。切换目标网卡只切换显示的列表，不会改动已有绑定关系。
+4. **严格 / 兼容模式**：每条规则可点击“模式”切换（对主程序操作会同步整组关联规则）：
+   - **严格（默认）**：改写通配绑定与显式单播绑定（适合 TIM、QQ、游戏等显式绑定本地网卡的 UDP 应用）；
+   - **兼容**：只改写通配绑定，显式绑定到非目标地址的连接会被 fail-closed 阻断而不会回落默认网卡。
+   - 两种模式都不会在失败时回退默认网卡。
+5. **关联进程自动打包**：绑定主程序时会扫描同一产品的安装目录（必要时上溯一至两级），将同目录/子目录下的更新器、辅助程序、包管理组件等关联 exe（最多 8 个）一并绑定到当前目标网卡。列表默认只显示主程序行，主程序行显示“N 关联”胶囊，点击展开/收起该组关联程序（展开行带“关联”标记）。改绑主程序或切换模式会同步整组；删除主程序会移除整组，单独删除关联行只移除它；已经单独断网的关联程序保持断网；规则总数不足 32 条时按剩余空间加入，空间不足会优先保障主程序并提示。
+6. **实时数据与连接**：规则行显示目标地址、协议、状态与实时上下行速率；下方“实时连接”卡片显示已绑定应用的活跃套接字。逐应用速率依赖管理员权限下的 TCP ESTATS（IPv4 TCP 连接）；纯 UDP、仅 IPv6 或空闲连接可能显示 `0 B/s`；网卡级实时速率来自系统计数器。
+7. **规则生效时机**：新添加的分流规则默认使用严格模式并立即生效；打开软件会自动加载 `rules.json` 并重新下发。添加、改绑或切换模式后，应用已建立的老连接/旧 socket 需要完全退出并重启对应程序才会按新规则重新绑定；重启前不会回落到默认网卡（严格模式下旧源地址会被内核守卫阻断）。
+
+### 应用断网
+
+- 左侧“本机应用”列出正在运行的桌面应用（可搜索）；把应用拖到右侧“已断网应用”即可立即切断其全部联网；也可以点击顶部“选择应用”或左侧“手动选择”打开 Windows 原生文件选择窗口添加 `.exe`/`.lnk`，或把外部文件直接拖入右侧卡片。
+- 内核使用零目标 strict 规则配合 `FwpsFlowAbort0`：既中止已建立的 TCP/UDP 连接，也在 `ALE_AUTH_CONNECT` 拦截新连接。
+- 加入断网时同样自动扫描安装目录（最多 8 个关联进程）；列表默认折叠关联行，主程序行显示“N 关联”；拖回主程序或点击“恢复”会连同关联进程整组恢复，单独恢复关联行只恢复它；右侧“全部恢复”可清空断网列表。
+- 断网列表保存在 `C:\ProgramData\NetPicker\blocked_apps.json`，与分流规则合并后在驱动中生效（每个断网应用对应一条零目标 strict 规则，与分流合计最多 32 条；空间不足时优先保障主程序并提示部分关联程序未加入）。
+- **断网优先**：同一应用同时命中分流和断网时以断网规则为准；解除断网后，如果其分流规则仍然存在则自动恢复分流。
+- **注意**：关联进程中可能包含被其他软件共用的组件（如 `WindowsPackageManagerServer.exe`、`winget.exe`），断网后本机同名程序的联网也会受影响；不需要时可在右侧列表展开主程序的“N 关联”后单独“恢复”。
+
+### 设置与托盘
+
+- **开机自启**：创建高权限登录计划任务 `NetPickerAutostart`，登录后以 `--minimized` 启动到托盘；取消勾选即删除任务。
+- **关闭窗口时最小化到托盘**：勾选后点击关闭仅隐藏到托盘，规则继续生效；左键/双击托盘图标显示主界面，右键可选择“显示主界面”或“退出并释放规则”。
+- 未勾选时关闭会弹出确认并退出；退出（或托盘“退出并释放规则”）会清空驱动规则与持久化规则 blob，但保留 `rules.json` / `blocked_apps.json`，下次打开会自动加载并恢复。
+- “设置”页可查看内核引擎状态、驱动版本、规则数量、改写/阻断计数以及开机自启与托盘状态。
+
+### 数据与状态文件
+
+| 路径 | 说明 |
+| --- | --- |
+| `C:\ProgramData\NetPicker\rules.json` | 分流规则（目标网卡地址、模式、关联组信息） |
+| `C:\ProgramData\NetPicker\blocked_apps.json` | 断网应用列表（含关联组） |
+| `C:\ProgramData\NetPicker\settings.json` | 自启、关闭到托盘等偏好设置 |
+| `C:\ProgramData\NetPicker\traffic_stats.json` | 各网卡累计上下行字节数（跨重启累加，可在界面重置） |
+| `C:\ProgramData\NetPicker\icons\` | 应用图标缓存 |
+| `HKLM\SOFTWARE\NetPicker\RuleSetV1` | 驱动/服务持久化的规则 blob，`NetPickerWfpAgent` 在重启/BFE 重启后自动重放 |
+
+备份或迁移时复制前四个 JSON 文件即可；规则总数上限为 32 条（分流与断网共享）。
+
+## 环境配置与源码运行
+
+### 开发环境要求
+
+| 组件 | 版本 / 说明 |
+| --- | --- |
+| 操作系统 | Windows 10/11 x64（管理员权限） |
+| Python | 3.12 x64（已验证 3.12.3） |
+| GUI 运行时 | PySide6 6.12.1（Qt Quick / FluentWinUI3）、shiboken6 6.12.1 |
+| 系统 / COM | psutil（已验证 7.2.2，>=5.9）、pywin32（已验证 312，>=306） |
+| 打包（可选） | PyInstaller（已验证 6.22.3） |
+| 驱动构建（可选） | Visual Studio 2019/2022 Build Tools + Windows 10 SDK/WDK、测试签名工具 |
+
+当前 GUI 是自包含的 PySide6 应用；最终用户只需要分发包中的 `NetPicker.exe`，无需安装 Python。
+
+### 获取源码并安装依赖
+
+```powershell
+git clone https://github.com/1378059546/NetPicker.git
+cd NetPicker
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+可选构建依赖：
+
+```powershell
+pip install pyinstaller
+```
+
+> 若通过代理访问 GitHub / PyPI，请先配置 `HTTP_PROXY` / `HTTPS_PROXY` 或 pip 镜像源。
+
+### 运行源码 GUI
+
+确保驱动与过滤服务已经安装并运行（参见[快速开始](#快速开始)与[驱动构建与安装](docs/wfp-poc0-build.md)），然后在仓库根目录执行：
+
+```powershell
+python netpicker_main.py
+```
+
+- 普通权限启动时会自动请求管理员权限并重启自身；单实例互斥 `Global\NetPickerGuiSingleton_v1`，重复启动会激活已有窗口。
+- 启动后自动加载 `C:\ProgramData\NetPicker` 下的规则并下发驱动；使用 `--minimized` 可直接隐藏启动到托盘。
+- **演示模式**：不读写真实规则、不触碰 WFP 驱动，适合界面调试与截图：
+
+```powershell
+python netpicker_main.py --demo
+python netpicker_main.py --demo --page 0 --screenshot build\split.png
+```
+
+`--page 0|1|2` 分别对应 应用分流 / 应用断网 / 设置。
+
+### 检查驱动与规则状态
+
+```powershell
+python .\tools\rulectl\rulectl.py status
+python .\tools\rulectl\rulectl.py version
+python .\tools\rulectl\rulectl.py list-rules
+```
+
+`status` 预期返回 `driverVersion: 2`、`bfeReady: 1`、`rulesLoaded: 1`（已下发规则时），`packetsRewritten` / `packetsBlocked` 会随流量增长。
+
+### 驱动构建、安装与过滤服务（进阶）
+
+- `scripts\build-poc0.ps1` 使用 MSVC `cl.exe` / `link.exe` 编译 `driver\driver.c` 与 `driver\callout.c`，生成测试签名驱动 `build\poc0\NetPickerWfp.sys` 并复制 `NetPickerWfp.inf`。脚本默认路径为 VS2019 Build Tools（MSVC 14.29）与 Windows Kits 10.0.19041.0；如本机版本不同，请调整脚本路径或打开 `driver\NetPickerWfp.vcxproj` 使用 Visual Studio + WDK 构建。
+- 完整步骤与注意事项见 [`docs/wfp-poc0-build.md`](docs/wfp-poc0-build.md)。常用管理员命令：
+
+```powershell
+# 开启测试模式（Secure Boot 需已关闭，重启后生效）
+bcdedit /set testsigning on
+
+# 注册并启动内核驱动服务
+sc.exe create NetPickerWfpPoc0 type= kernel start= auto binPath= C:\NetPicker\build\poc0\NetPickerWfp.sys
+sc.exe start NetPickerWfpPoc0
+
+# 安装并启动用户态过滤服务（NetPickerWfpAgent，自动重放规则）
+C:\NetPicker\tools\rulectl\wfp_setup.exe install-service
+```
+
+- 修改 `callout.c` 中的 WFP 层/回调后，需要同步重建 `tools\rulectl\wfp_setup.c` → `wfp_setup.exe`（编译命令见 `docs/wfp-poc0-build.md`）。
+
+## 构建与打包
+
+仓库提供 `packaging/NetPicker.spec`，将 QML 界面、图标和 PySide6 QML 运行时打入单个 `NetPicker.exe`。在仓库根目录执行：
+
+```powershell
+pip install pyinstaller
+pyinstaller --noconfirm --clean --distpath build\gui-dist --workpath build\gui-work packaging\NetPicker.spec
+```
+
+输出为 `build\gui-dist\NetPicker.exe`。分发包还需要包含驱动/服务文件（见[安装测试版](#安装测试版)的完整目录），仅复制单个 exe 无法安装内核驱动。
+
+## 目录结构
+
+```text
 NetPicker/
-├── main.py        # 入口（DPI 感知 + 异常兜底）
-├── app.py         # 主窗口、网卡卡片、拖拽/启动/增删逻辑
-├── adapters.py    # 网卡枚举（PowerShell Get-NetAdapter + psutil）
-├── launcher.py    # .lnk 解析、PE 位数判断、ForceBindIP 调用
-├── storage.py     # config.json 持久化（GUID 主键 + 名称回退）
-├── icons.py       # exe 图标提取（ExtractIconEx），首字母色块兜底
-├── theme.py       # 深色主题常量（含监控配色/风险状态色）
-├── monitor/
-│   ├── estats.py  # iphlpapi ctypes：TCP ESTATS 字节 + 路由/网卡索引
-│   ├── sampler.py # 1 秒采样线程、不可变快照、风险判定
-│   └── ui.py      # 监控视图（网卡速率卡、应用列表、告警、连接明细）
-├── docs/          # 监控模块设计文档与图表
-├── tests/         # 90 项单测 + 33 项界面冒烟
-├── assets/        # ForceBindIP.exe / ForceBindIP64.exe / BindIP*.dll / FBI.ico
-└── run.bat        # 一键启动
+├─ netpicker_main.py         # Qt GUI 入口、单实例、管理员重启、--demo/--screenshot
+├─ netpicker_qt.py           # Qt Quick 后端（属性/槽、采样、托盘、规则下发）
+├─ netpicker_core.py         # 规则/断网持久化、合并、关联进程扫描、看门狗
+├─ adapters.py / launcher.py / relay.py
+├─ qml/                      # Main.qml、pages/、components/（AppPicker、NpCard 等）
+├─ driver/                   # WFP callout 驱动（driver.c/callout.c/.inf/.vcxproj）
+├─ tools/rulectl/            # rulectl.py 与 wfp_setup.c/exe
+├─ tools/npfilter/           # 小型过滤器辅助工具
+├─ monitor/                  # TCP ESTATS 与采样模块
+├─ scripts/                  # 驱动构建、安装与卸载脚本
+├─ packaging/NetPicker.spec  # PyInstaller 打包配置
+├─ requirements.txt          # Python 运行依赖
+├─ docs/                     # 设计文档、兼容性矩阵、构建文档
+└─ assets/                   # 应用图标及旧版 ForceBindIP 资源
 ```
 
-## 已知限制
+> `main.py` / `app.py` / `monitor/ui.py` 等是早期基于 ForceBindIP 的 Tkinter 启动器原型，不属于当前 WFP + Qt Quick 主程序；当前主程序入口为 `netpicker_main.py`。
 
-- ForceBindIP 注入部分程序（受保护进程、某些游戏反作弊、UWP 应用）会失败，失败时请以管理员身份运行 NetPicker 后重试；
-- IP 变化（DHCP）无需担心：每次点击启动前都会实时重查该网卡的 IPv4；
-- 仅支持 Windows，需要 `powershell`（获取网卡 GUID，缺失时回退按名称标识）；
-- 标题栏为系统默认样式（tkinter 限制），卡片区域为自绘深色圆角风格。
+## 常见问题
 
-## 第三方组件
+**Q：为什么必须关闭 Secure Boot / 开启测试模式？**
 
-- [`ForceBindIP`](https://r1ch.net/projects/forcebindip) © r1ch.net，freeware，按原样随本项目分发于 `assets/`，用于把目标进程的 socket 绑定到指定网卡 IP；版权与授权归原作者，如不希望随仓库分发请自行删除该目录并从官网下载。
-- 图标、网卡枚举依赖：`psutil`、`pywin32`、`pillow`、`tkinterdnd2`（均为各自许可证）。
+A：当前驱动使用本地测试证书签名，未经过 Microsoft 正式签名/WHQL；Secure Boot 开启时测试签名驱动无法加载。桌面出现“测试模式”水印是正常现象。公开发行需要 EV 代码签名证书与 Microsoft attestation/WHQL。
+
+**Q：启动后没有窗口，或重复启动没反应？**
+
+A：先检查是否已有实例在运行（单实例会激活已有窗口），并确认以管理员权限运行；首次启动需要数秒加载驱动与规则。可查看 `%TEMP%\netpicker-qml.log` 与 `%TEMP%\netpicker-crash.log`。
+
+**Q：为什么分流列表看不到刚添加的应用？**
+
+A：列表只显示绑定到当前所选目标网卡的应用。请切换到对应目标网卡，或查看卡片副标题/底部提示中的“其他网卡 N 个已隐藏”。
+
+**Q：为什么应用实时速率显示 0 B/s，但程序实际在联网？**
+
+A：逐应用速率依赖管理员权限下的 Windows TCP ESTATS，只统计 IPv4 TCP 连接的字节增量；纯 UDP、仅 IPv6、未建立 TCP 连接或空闲应用会显示 `0 B/s`。网卡级实时速率与累计流量来自系统计数器，可用于判断整体流量。若应用排在多条规则之后而一直为 0，请更新到最新版本（已修复采样截断问题）。
+
+**Q：为什么断网某个程序后，其他软件也断网了？**
+
+A：可能自动打包了共用组件（如 `WindowsPackageManagerServer.exe`、`winget.exe`、通用更新器）。在“已断网应用”列表展开主程序的“N 关联”，单独“恢复”对应关联行即可。
+
+**Q：网卡掉线或 IP 变化后，被绑定应用会走默认网卡吗？**
+
+A：不会。分流规则 fail-closed：目标网卡不可用、缺少地址族目标或新流程本地地址不是目标地址时，只阻断该应用，不回退默认网卡；未绑定应用不受影响。网卡恢复或 IP 变化时，看门狗（约 0.18 秒）会自动跟随新主 IP 并恢复放行；旧连接需要重启应用。
+
+**Q：修改规则、模式或网卡后，为什么老程序还走旧线路？**
+
+A：Windows 在连接建立时选定出口，已有 socket/连接不会自动改绑。请完全退出并重启对应程序；重启前旧源地址会被内核守卫阻断，不会回落到默认网卡。
+
+**Q：支持 UWP 应用或所有游戏吗？**
+
+A：UWP / AppContainer 包身份匹配尚未实现，且不在自动添加列表中；可尝试拖拽或浏览文件添加，但可能无法拦截其网络。部分反作弊/受保护进程也可能限制或拒绝测试签名驱动运行。
+
+## 安全说明与已知限制
+
+- 测试签名驱动与安装脚本仅用于受信任的个人或内部测试机；不要在存放敏感数据、受公司安全策略管理或开启 BitLocker 又不方便重启的电脑上安装；共享/多用户机器不要安装（PoC 阶段的 IOCTL 安全描述符较宽松）。
+- UWP / AppContainer 包族匹配尚未实现；安装目录之外的系统服务或 COM 代理产生的网络流量无法自动发现。
+- 关联进程打包可能包含被其他软件共用的通用组件，可能影响本机其他调用者；可在列表中单独移除或恢复。
+- 规则生效前已创建的显式绑定 UDP 流（部分游戏/IM）需要重启应用才会按新规则改写。
+- 逐应用实时速率仅支持 IPv4 TCP ESTATS；纯 UDP 或 IPv6 连接的逐应用速率可能显示 `0 B/s`，不代表没有分流。
+- 规则总数上限为 32 条（分流 + 断网共享，关联进程也占规则名额）。
+- 当前仅在 Windows 10 22H2 VM 与 Windows 11 宿主机验证；其他 Windows 版本及 ARM64 未验证。公开发行前仍需完成驱动正式签名、IOCTL ACL 收紧与安装器打包。
+
+## 相关文档
+
+- [docs/wfp-plan.md](docs/wfp-plan.md) — WFP 方案与总体设计
+- [docs/wfp-compat-matrix.md](docs/wfp-compat-matrix.md) — 兼容性矩阵、实现细节与验证记录
+- [docs/wfp-poc0-build.md](docs/wfp-poc0-build.md) — 驱动构建、安装与调试
+- [docs/design-monitor.md](docs/design-monitor.md) — 监控模块设计（ESTATS 等）
+- [docs/design-app-family.md](docs/design-app-family.md) — 关联进程/应用族设计
 
 ## 许可证
 
-本项目代码采用 MIT 许可证，详见 `LICENSE`（如有）。第三方组件遵循其自身许可证。
+本项目代码采用 MIT 许可证，详见 [`LICENSE`](LICENSE)。旧版 `assets/` 中的 ForceBindIP 资源版权归原作者（r1ch.net）所有；其他第三方组件遵循各自许可证。
+
+---
+
+**简体中文** | [English](README.en.md) | [日本語](README.ja.md) · [回到顶部](#netpicker)

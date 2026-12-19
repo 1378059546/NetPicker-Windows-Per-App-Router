@@ -10,6 +10,7 @@ venv/
 build/
 dist/
 *.spec
+!packaging/NetPicker.spec
 
 # 本地/临时文件
 *.bak
