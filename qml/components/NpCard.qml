@@ -9,6 +9,8 @@ Rectangle {
     property string icon: ""
     property color iconColor: Theme.accent
     default property alias content: body.data
+    // Optional controls placed at the right side of the card header.
+    property alias header: headerSlot.data
 
     color: Theme.surface
     radius: 14
@@ -68,6 +70,11 @@ Rectangle {
                     elide: Text.ElideRight
                     Layout.fillWidth: true
                 }
+            }
+            RowLayout {
+                id: headerSlot
+                Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                spacing: 8
             }
         }
 

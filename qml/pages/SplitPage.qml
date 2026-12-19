@@ -9,6 +9,8 @@ Item {
     id: page
     objectName: "splitPage"
 
+    signal addAppRequested()
+
     property var st: backend.state
     readonly property var counts: st.counts || ({ split: 0, blocked: 0, effective: 0, strict: 0, compat: 0, max: 32 })
     // Groups whose related helper rows are expanded (collapsed by default).
@@ -150,6 +152,16 @@ Item {
                     subtitle: page.cardSubtitle
                     icon: "\uE8AB"
                     iconColor: Theme.accent
+
+                    header: NpButton {
+                        objectName: "npAddAppButton"
+                        variant: "primary"
+                        glyph: "\uE710"
+                        text: "添加应用"
+                        fontSize: 12
+                        implicitHeight: 32
+                        onClicked: page.addAppRequested()
+                    }
 
                     ListView {
                         id: rulesList
@@ -405,17 +417,18 @@ Item {
                         Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
                         Layout.fillWidth: true
                         glyph: "\uE8AB"
+                        hintMaxWidth: 470
                         title: page.selectedIp.length
                                ? ("「" + page.selectedNicName + "」还没有绑定应用")
                                : "还没有绑定任何应用"
                         hint: page.selectedIp.length
-                              ? ("当前目标网卡为 " + page.selectedNicName + "（" + page.selectedIp
-                                 + "）。把应用拖到这里或点右上角「添加应用」即可绑定；"
+                              ? ("当前目标网卡：" + page.selectedNicName + "（" + page.selectedIp + "）\n"
+                                 + "点击列表上方「添加应用」选择程序，或把 .exe / .lnk 拖到这里。\n"
                                  + (page.hiddenOtherMains > 0
                                     ? "绑定在其他网卡的 " + page.hiddenOtherMains
                                       + " 个应用已隐藏，切换右侧目标网卡即可查看。"
-                                    : "绑定到其他网卡的应用不会显示在这里。"))
-                              : "先在右侧选择目标网卡，然后把应用拖到这里或点击右上角「添加应用」。绑定时会自动把同目录的更新器、辅助程序等关联进程一并绑定；所有流量强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
+                                    : "绑定时会自动把同目录的关联进程一并绑定。"))
+                              : "先在右侧选择目标网卡，再点击列表上方「添加应用」选择程序，或把应用拖到这里。\n绑定时会自动把同目录的更新器、辅助程序等关联进程一并绑定；所有流量强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
                     }
                 }
 

@@ -288,7 +288,7 @@
   - **关键根因**：原生对话框打开后反复触发 `Windows fatal exception: code 0x8001010e`（`RPC_E_WRONG_THREAD` 首次机会异常）并非 `QFileDialog` 本身，而是 `QFileIconProvider.icon().pixmap()` 的副作用；替换图标提取后原生对话框全流程 faulthandler 日志 0 字节。
   - demo 种子新增“以太网 192.168.2.47”上的 Steam 分流规则与 11 个已安装应用，便于验证双网卡过滤与选择窗口。
 - `qml/components/AppPicker.qml`（新增）：模态 Popup；左侧应用清单支持按名称/路径搜索及“全部 / 运行中 / 已安装”筛选、勾选多选、真实图标显示；右侧已选列表可逐个移除；顶部显示目标网卡，底部“浏览文件…”→`backend.browseApps()`，“确定绑定”→`backend.addApps(paths)` 并关闭；未选应用或未选网卡时禁用确认。
-- `qml/Main.qml`：分流页右上角“添加应用”改为打开 `AppPicker`。
+- `qml/Main.qml`：分流页“添加应用”改为打开 `AppPicker`（2026-12-19 后续已把按钮移到列表卡片标题栏，见下文）。
 - `qml/pages/SplitPage.qml`：按当前 `selectedIp` 过滤 `splitRules` 后再交给 `Grouping.collapse`；卡片标题/副标题动态显示当前网卡与隐藏的其他网卡主程序数量；新增底部提示条；空状态按当前网卡与隐藏数量给出说明。
 
 | 场景 | 操作 | 结果 | 证据 |
@@ -303,6 +303,28 @@
 | 宿主机部署 + 实机只读检查 | 替换三处 exe 并重启 GUI；`build\live_gui_check.py` 打开选择窗口后取消 | PASS | 新 GUI 进程存活；实机状态 12 条分流（USB 192.168.100.100：TIM/firefox/msedge；有线 192.168.2.47：GameViewer + 8 个关联折叠为“8 关联”）+ 13 条断网 = 25 条规则已下发；当前选中“有线 192.168.2.47”时列表仅显示 GameViewer，底部提示“另有 3 个应用绑定在其他网卡，已按当前目标网卡隐藏”；选择窗口显示实时扫描合并的约 130 个本机应用（真实图标、运行中/已安装标记）；取消后规则文件未变、无新 QML/崩溃日志（`build\live_0_home.png`、`build\live_1_picker.png`） |
 
 宿主机验证后状态（2026-12-19 10:40）：驱动保持 `64F3C30C8C3EA1AF`，`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；GUI 更新为 `CA9FFC473B2E12ACD6C52556B7F7BABB8BC2D716CC9498F62B41534B13348DE1`（174,872,853 字节），同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`，好友包 `dist\NetPicker-friend-test.zip` 已重建（181,471,197 字节，SHA256 前缀 `195D9ABCBC04095E`，桌面副本已更新）；`rules.json` 12 条分流 + `blocked_apps.json` 13 条断网合并 25 条，`RuleSetV1` 头 `ruleCount=0x19(25)`，`rulesLoaded=1`；旧 exe/状态备份 `backup\host-20261219-1040\`；默认路由（USB ifIndex 25 / 以太网 ifIndex 12）、两张活动网卡、防火墙三配置启用、外网 HTTP 200 保持正常；使用说明与朋友安装指南已同步。
+
+### Edge 实时速率修复 + “添加应用”移至列表上方 + 空网卡状态整理（2026-12-19，Qt GUI）
+
+问题与根因：
+- **Edge 分流生效但实时速率一直 0 B/s**：`NetPickerBackend._monitor_tick()` 对每条分流规则做 TCP ESTATS 字节采样时只遍历 `apps[:10]`（前 10 条规则）。实机 Edge 主程序位于 GameViewer 主程序 + 8 个关联规则之后（第 12 条），其后的 Edge 关联规则同样被截断，因此 `appRates` 从未包含 Edge，界面只能显示 0 B/s。修复：去掉 `[:10]` 上限，采样全部已绑定规则（规则总数本身受 32 条预算限制）。
+- **所选网卡无绑定应用时的空状态显示**：提示中“点右上角「添加应用」”随按钮移动失效，且长句在 340px 宽度内自动换行把“隐藏”拆到两行。修复：`EmptyState.qml` 增加 `hintMaxWidth`（SplitPage 设为 470），空状态改为明确换行的居中说明并改为“点击列表上方「添加应用」”。
+
+界面改动：
+- `qml/components/NpCard.qml`：新增 `header` 插槽（卡片标题栏右侧控件区）。
+- `qml/pages/SplitPage.qml`：新增 `addAppRequested()` 信号；“添加应用”按钮移入“已绑定应用”卡片标题栏右侧（列表正上方，空列表时也始终可见）；空状态标题/提示文案与最大宽度调整。
+- `qml/Main.qml`：移除顶部栏“添加应用”按钮（保留暂停/启动），通过 `SplitPage { onAddAppRequested: appPicker.openPicker() }` 打开选择窗口。
+
+| 场景 | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 超过 10 条规则的实时采样 | `build\app_rates_test.py`（12 条分流规则，Edge 主程序放第 12 条，模拟连接字节递增） | PASS | 第 12 条 Edge 也被采样并进入 `appRates`，两轮采样后 `up/down > 0`（修复前 `apps[:10]` 会遗漏第 11 条及以后所有规则）；12 条规则全部有速率 |
+| 实机监控循环 | 读取实机 19 条规则（含 15 条关联），真实调用 `get_connections_snapshot` + `sample_app_bytes` 两轮 | PASS | `msedge.exe` 进入 `appRates` 且返回非零（实测 37 B/s ↑、6.2 KB/s ↓，随连接流量变化）；TIM/GameViewer 按实际连接状态返回 |
+| 界面回归 | `build\app_window_test.py`、`native_qml_select_test.py`、`native_browse_test.py`、`qt_full_picker_test.py`、`qt_interact_test.py`（page 0/1）、`qt_drag_url_test.py`（block/split）、`netpicker_main.py --demo --screenshot` | PASS | 新位置“添加应用”按钮可打开选择窗口；原生选文件、勾选/移除/确定/取消、折叠展开、重置累计、外部拖拽全部通过；QML 日志 0 字节 |
+| 空状态布局 | 源码/冻结 demo 截图（选择无规则网卡 WLAN 192.168.1.23） | PASS | 卡片标题栏右侧显示“添加应用”；空状态三行居中展示“当前目标网卡 / 点击列表上方「添加应用」… / 绑定在其他网卡的 N 个应用已隐藏…”，无拆词或截断；`build\shot_empty_new.png` |
+| 冻结 exe | `--demo --page 0/1/2 --screenshot` + `build\frozen_ui_test.py`（真实鼠标点击新位置按钮→选择窗口→原生对话框选入 Chrome→取消） | PASS | 三页截图正常、退出码 0、QML/崩溃日志干净；原生对话框选择流程正常且未改动规则 |
+| 宿主机实机验证 | 部署新 exe 重启 GUI；`build\live_gui_check.py`（新位置按钮打开选择窗口后取消）；`build\live_edge_rate_check.py`（headless Edge 加载页面产生真实流量并截屏） | PASS | 顶部栏不再有“添加应用”，列表卡片标题栏按钮可用；选择窗口显示约 130 个应用；真实 msedge 流量时实机界面 `msedge` 行显示 `↑ 13.2 KB/s / ↓ 785.2 KB/s`（`build\live_edge_3.png`）；QML 日志无输出、崩溃日志无 fatal；`rules.json` 19 条分流 + `blocked_apps.json` 13 条断网合并 32 条，`RuleSetV1` 头 `ruleCount=0x20(32)` |
+
+宿主机验证后状态（2026-12-19 11:07）：驱动保持 `64F3C30C8C3EA1AF`，`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；GUI 更新为 `294EE2EA76AC9EBBABA114D4279B0E135D4D5FA03D76FD63EEB413B181431F60`（174,872,355 字节），同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；`rules.json` 19 条分流（4 主程序：TIM / Firefox / GameViewer+8 关联 / Edge+7 关联，均在 USB 192.168.100.100；Edge 组投用后由用户在界面切为严格）+ `blocked_apps.json` 13 条断网合并 32 条；旧 exe/状态备份 `backup\host-20261219-1105\`；好友包 `dist\NetPicker-friend-test.zip` 已重建（181,471,091 字节，SHA256 前缀 `E5CC9FD146583014`，桌面副本更新）；使用说明与朋友安装指南的按钮位置文案已同步。
 
 
 ## 关键实现说明（影响可用性）

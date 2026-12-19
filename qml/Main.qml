@@ -336,14 +336,6 @@ ApplicationWindow {
                             onClicked: backend.toggleActive()
                         }
                         NpButton {
-                            objectName: "npAddAppButton"
-                            visible: appWindow.pageIndex === 0
-                            variant: "primary"
-                            glyph: "\uE710"
-                            text: "添加应用"
-                            onClicked: appPicker.openPicker()
-                        }
-                        NpButton {
                             visible: appWindow.pageIndex === 1
                             glyph: "\uE72C"
                             text: "刷新"
@@ -366,7 +358,9 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     currentIndex: appWindow.pageIndex
-                    SplitPage {}
+                    SplitPage {
+                        onAddAppRequested: appPicker.openPicker()
+                    }
                     BlockPage {}
                     SettingsPage {}
                 }

@@ -1299,7 +1299,10 @@ class NetPickerBackend(QObject):
                 rows = core.get_connections_snapshot(names)
             except Exception as e:
                 err = str(e)
-            for app in apps[:10]:
+            # Sample every bound rule, not just the first 10: a main app can sit
+            # behind a long block of related helper rules (e.g. Edge after 8
+            # GameViewer helpers) and must still show its live throughput.
+            for app in apps:
                 try:
                     base = os.path.basename(app).lower()
                     key = base[:-4] if base.endswith(".exe") else base

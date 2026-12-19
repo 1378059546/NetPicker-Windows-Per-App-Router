@@ -7,6 +7,7 @@ ColumnLayout {
     property string glyph: "\uE7B8"
     property string title: ""
     property string hint: ""
+    property int hintMaxWidth: 340
     spacing: 8
 
     Rectangle {
@@ -35,7 +36,7 @@ ColumnLayout {
     }
     Text {
         Layout.alignment: Qt.AlignHCenter
-        Layout.maximumWidth: 340
+        Layout.maximumWidth: root.hintMaxWidth
         text: root.hint
         color: Theme.muted
         font.family: Theme.font

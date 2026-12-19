@@ -295,6 +295,19 @@ Rule {
 > `build\frozen_ui_test.py`（冻结 exe 选择窗口 + 原生对话框自动选文件后取消）、`build\live_gui_check.py`
 > （实机只读打开选择窗口并取消）及全部既有回归 PASS；详情见 `docs/wfp-compat-matrix.md` 的
 > “应用选择窗口 + 系统原生文件对话框 + 按目标网卡过滤（2026-12-19）”。
+>
+> 进度（2026-12-19，Edge 实时速率修复 + 按钮移至列表上方 + 空状态整理）：修复
+> `NetPickerBackend._monitor_tick()` 仅对 `apps[:10]` 采样导致位于 GameViewer 8 个关联规则之后的
+> Edge 主程序（第 12 条）实时速率永远为 0 B/s 的问题，改为采样全部已绑定规则；`qml/components/NpCard.qml`
+> 新增标题栏右侧 `header` 插槽，`SplitPage.qml` 将“添加应用”按钮从顶部栏移到“已绑定应用”列表卡片
+> 标题栏（列表正上方，空列表也常驻），通过 `addAppRequested` 信号由 `Main.qml` 打开 `AppPicker`；
+> `EmptyState.qml` 增加 `hintMaxWidth`，所选网卡无绑定应用时改用三行居中说明并改为“点击列表上方
+> 「添加应用」”，避免“隐藏”被折行拆开。冻结 exe SHA256 前缀 `294EE2EA76AC9EBB`（174,872,355 字节），
+> 已部署到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；好友包重建（SHA256 前缀
+> `E5CC9FD146583014`）。测试：`build\app_rates_test.py`（第 12 条 Edge 速率非零）、既有源码/拖拽/选择窗口回归、
+> `build\frozen_ui_test.py`（新按钮位置 + 原生选文件 + 取消）、`build\live_gui_check.py` 与
+> `build\live_edge_rate_check.py`（实机 msedge 行显示 13.2 KB/s ↑ / 785.2 KB/s ↓）；宿主机 `RuleSetV1`
+> `ruleCount=0x20(32)`；详见 `docs/wfp-compat-matrix.md` 的“Edge 实时速率修复 + ‘添加应用’移至列表上方 + 空网卡状态整理（2026-12-19）”。
 
 ---
 
