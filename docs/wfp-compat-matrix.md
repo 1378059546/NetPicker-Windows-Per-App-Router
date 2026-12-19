@@ -258,6 +258,7 @@
 | 拖拽交互（宿主机，真实鼠标事件） | `build\qt_drag_test.py`、`build\qt_drag_url_test.py`（demo 后端记录调用） | PASS | 左→右触发 `blockApp(<path>)`，右→左触发 `unblockApp(<path>)`；外部 `file:///` 文件拖到断网右侧触发 `blockApps(...)`、拖到分流列表触发 `addApps(...)` |
 | 断网列表实机持久化 | 宿主通过界面断网 4 个 Adobe 后台服务后重启 GUI 到最终构建 | PASS | `blocked_apps.json` 4 条被自动加载并与 4 条分流规则合并为 8 条下发（`RuleSetV1.ruleCount=8`），界面显示 分流应用 4 / 断网应用 4 / 生效规则 8/32 |
 | 关联进程自动打包 | 核心/后端测试（临时状态目录 + 真实 UniGetUI 安装目录只读扫描） | PASS | `find_related_executables` 对 `UniGetUI.Avalonia.exe` 检出 8 个关联程序（`pinget.exe`、`UniGetUI.exe`、`UniGetUI Elevator.exe`、`UniGetUI.Installer.exe`、`WingetUI.exe`、`winget.exe`、`WindowsPackageManagerServer.exe`、`UniGetUI Elevator (Legacy).exe`）；`_block_paths` 加入主程序时自动追加 8 个关联项（列表分组显示“关联 / 随主程序加入”），拖回主程序级联移除全部 9 项；规则接近 32 条时优先保障主程序并提示；Downloads 等共享目录不扫描避免误伤；`exclude_keys` 避免抢占已在分流列表中的 exe |
+| 分流关联进程同步 | 后端测试（临时状态目录 + 模拟下发） | PASS | `addApps` 绑定 `UniGetUI.Avalonia.exe` 自动生成 9 条分流规则（主程序 + 8 个 `related/group` 关联规则，同一目标）；`toggleMode` 主程序同步切换 8 个关联规则为兼容；改绑另一网卡后 9 条规则目标全部更新；删除主程序级联删除 9 条；把该主程序加入断网时 8 个关联程序同样被断网（`merge_rules` 断网优先，解锁后分流规则恢复）；32 条预算下仅加主程序并提示；已独立断网的 `pinget.exe` 不被分流覆盖 |
 | 手动选择对话框 | 源码全量 GUI 测试调用 `pickApps("split")` 并自动关闭 | PASS | `DontUseNativeDialog` 下对话框正常打开/关闭，`pickApps` 返回，faulthandler 日志 0 字节；修复前 native 对话框反复记录 `Windows fatal exception: code 0x8001010e` |
 | 单实例 | 进程 A 持锁时进程 B 调用 `_acquire_single_instance()` | PASS | B 返回 False 并立即找到已有窗口；`--demo`/`--screenshot` 不占用单实例锁 |
 

@@ -42,6 +42,7 @@ Item {
                 label: "分流应用"
                 value: String(page.counts.split)
                 hint: "严格 " + page.counts.strict + " · 兼容 " + page.counts.compat
+                      + ((page.counts.splitRelated || 0) > 0 ? " · 含 " + page.counts.splitRelated + " 个关联" : "")
                 glyph: "\uE774"
                 tone: Theme.accent
             }
@@ -87,7 +88,7 @@ Item {
                     id: rulesCard
                     anchors.fill: parent
                     title: "已绑定应用"
-                    subtitle: "把 .exe 或 .lnk 文件拖到此区域，即可绑定到当前目标网卡"
+                    subtitle: "把 .exe 或 .lnk 文件拖到此区域，即可绑定到当前目标网卡（自动包含关联进程）"
                     icon: "\uE8AB"
                     iconColor: Theme.accent
 
@@ -141,11 +142,28 @@ Item {
                                             font.pixelSize: 13
                                             font.weight: Font.DemiBold
                                             elide: Text.ElideRight
-                                            Layout.maximumWidth: 118
+                                            Layout.maximumWidth: modelData.blocked ? 78 : (modelData.related ? 96 : 118)
                                         }
                                         Chip {
                                             text: modelData.modeLabel
                                             tone: modelData.mode === "strict" ? Theme.green : Theme.amber
+                                        }
+                                        Rectangle {
+                                            visible: modelData.related === true && !modelData.blocked
+                                            implicitWidth: 32
+                                            implicitHeight: 18
+                                            radius: 5
+                                            color: Theme.rgba(Theme.accent, 0.16)
+                                            border.width: 1
+                                            border.color: Theme.rgba(Theme.accent, 0.3)
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "关联"
+                                                color: Theme.accentHi
+                                                font.family: Theme.font
+                                                font.pixelSize: 10
+                                                font.weight: Font.Medium
+                                            }
                                         }
                                         Chip {
                                             visible: modelData.blocked
@@ -154,7 +172,9 @@ Item {
                                         }
                                     }
                                     Text {
-                                        text: modelData.app
+                                        text: modelData.related
+                                              ? ("随 " + (modelData.groupName || "主程序") + " 加入 · " + modelData.app)
+                                              : modelData.app
                                         color: Theme.muted
                                         font.family: Theme.font
                                         font.pixelSize: 11
@@ -238,7 +258,7 @@ Item {
                         Layout.fillWidth: true
                         glyph: "\uE8AB"
                         title: "还没有绑定任何应用"
-                        hint: "先在右侧选择目标网卡，然后把应用拖到这里或点击右上角「添加应用」。所有流量都会强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
+                        hint: "先在右侧选择目标网卡，然后把应用拖到这里或点击右上角「添加应用」。绑定时会自动把同目录的更新器、辅助程序等关联进程一并绑定；所有流量强制走所选网卡，网卡掉线时自动阻断，绝不回退到默认网络。"
                     }
                 }
 

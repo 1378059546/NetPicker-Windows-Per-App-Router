@@ -763,6 +763,78 @@ def remove_blocked_cascade(blocked: list[dict], app: str) -> tuple[list[dict], l
     return kept, removed
 
 
+def remove_split_cascade(rules: list[dict], app: str) -> tuple[list[dict], list[dict]]:
+    """Remove app's split rule; if it is a main entry, also remove the helper
+    rules that were auto-added with it (single helper removal removes only it)."""
+    key = _norm_key(app)
+    kept: list[dict] = []
+    removed: list[dict] = []
+    for r in rules:
+        rkey = _norm_key(r.get("app", ""))
+        if rkey == key or (r.get("related") and _norm_key(r.get("group", "")) == key):
+            removed.append(r)
+        else:
+            kept.append(r)
+    return kept, removed
+
+
+def add_split_with_related(
+    split: list[dict],
+    blocked: list[dict],
+    app_path: str,
+    make_rule,
+    *,
+    max_related: int | None = None,
+) -> tuple[list[dict], list[dict], list[dict], bool]:
+    """Insert/replace app_path's split rule and bundle helper executables that
+    ship with the same product (same discovery as the block list).
+
+    Re-binding a main app replaces its rule and refreshes its auto-added group
+    helpers to the new target NIC.  Helpers that are already blocked or already
+    have their own split rule are left untouched.
+    Returns (new_split, added_rules, removed_rules, limited).
+    """
+    app = str(app_path or "")
+    key = _norm_key(app)
+    out = [dict(r) for r in split]
+    removed = [r for r in out
+               if _norm_key(r.get("app", "")) == key
+               or (r.get("related") and _norm_key(r.get("group", "")) == key)]
+    out = [r for r in out
+           if not (_norm_key(r.get("app", "")) == key
+                   or (r.get("related") and _norm_key(r.get("group", "")) == key))]
+    if not key:
+        return out, [], removed, False
+
+    main_rule = make_rule(app)
+    out.append(main_rule)
+    added: list[dict] = [main_rule]
+    combined_now = len(merge_rules(out, blocked))
+    if combined_now > MAX_RULES:
+        raise RuntimeError(f"规则数量超过驱动上限 {MAX_RULES}，请先移除部分断网或分流应用")
+
+    limit = RELATED_MAX if max_related is None else max(0, int(max_related))
+    existing_keys = {_norm_key(r.get("app", "")) for r in out}
+    blocked_keys = {_norm_key(e.get("app", "")) for e in blocked}
+    wanted: list[str] = []
+    for rel in find_related_executables(app, limit=RELATED_MAX * 2):
+        rk = _norm_key(rel)
+        if rk == key or rk in existing_keys or rk in blocked_keys:
+            continue
+        wanted.append(rel)
+    room = max(0, MAX_RULES - combined_now)
+    take = min(len(wanted), room, limit)
+    limited = take < len(wanted)
+    for rel in wanted[:take]:
+        rule = make_rule(rel)
+        rule["related"] = True
+        rule["group"] = app
+        out.append(rule)
+        added.append(rule)
+        existing_keys.add(_norm_key(rel))
+    return out, added, removed, limited
+
+
 # ---------------------------------------------------------------------------
 # live connections / app inventory
 # ---------------------------------------------------------------------------

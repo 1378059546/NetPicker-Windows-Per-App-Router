@@ -7,6 +7,7 @@ import "../components"
 Item {
     id: page
     property var st: backend.state
+    readonly property var counts: st.counts || ({ split: 0, splitRelated: 0, blocked: 0, blockedRelated: 0, effective: 0, strict: 0, compat: 0, max: 32 })
     property string query: ""
 
     readonly property var runningFiltered: {
@@ -267,7 +268,8 @@ Item {
                         Layout.fillWidth: true
                         spacing: 8
                         Chip {
-                            text: (backend.blockedApps || []).length + " 个应用已断网"
+                            text: page.counts.blocked + " 个应用已断网"
+                                  + ((page.counts.blockedRelated || 0) > 0 ? "（含 " + page.counts.blockedRelated + " 个关联）" : "")
                             tone: (backend.blockedApps || []).length > 0 ? Theme.red : Theme.muted
                         }
                         Item { Layout.fillWidth: true }

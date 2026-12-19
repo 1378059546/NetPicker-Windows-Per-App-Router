@@ -141,7 +141,9 @@ class NetPickerBackend(QObject):
     # ------------------------------------------------------------------
     def _state(self) -> dict:
         combined = core.merge_rules(self._split, self._blocked)
-        strict = sum(1 for r in self._split if str(r.get("mode", "")).lower() == "strict")
+        split_main = [r for r in self._split if not r.get("related")]
+        blocked_main = [e for e in self._blocked if not e.get("related")]
+        strict = sum(1 for r in split_main if str(r.get("mode", "")).lower() == "strict")
         sel = next((a for a in self._adapters if a.get("ip") == self._selected_ip), None)
         return {
             "active": self._active,
@@ -149,12 +151,14 @@ class NetPickerBackend(QObject):
             "busy": self._busy,
             "status": self._status,
             "counts": {
-                "split": len(self._split),
-                "blocked": len(self._blocked),
+                "split": len(split_main),
+                "splitRelated": max(0, len(self._split) - len(split_main)),
+                "blocked": len(blocked_main),
+                "blockedRelated": max(0, len(self._blocked) - len(blocked_main)),
                 "effective": len(combined),
                 "max": core.MAX_RULES,
                 "strict": strict,
-                "compat": max(0, len(self._split) - strict),
+                "compat": max(0, len(split_main) - strict),
             },
             "settings": {
                 "autostart": bool(self._settings.get("autostart", False)),
@@ -176,6 +180,11 @@ class NetPickerBackend(QObject):
     def _rules_view(self) -> list[dict]:
         out = []
         blocked_keys = {core._norm_key(e.get("app", "")) for e in self._blocked}
+        names: dict[str, str] = {}
+        for r in self._split:
+            app = str(r.get("app") or "")
+            if app:
+                names[core._norm_key(app)] = Path(app).stem
         for r in self._split:
             app = str(r.get("app") or "")
             if not app:
@@ -193,6 +202,9 @@ class NetPickerBackend(QObject):
             else:
                 status, level = "有效", "ok"
             mode = "strict" if str(r.get("mode", "")).lower() == "strict" else "compat"
+            related = bool(r.get("related"))
+            group = str(r.get("group") or "")
+            group_name = names.get(core._norm_key(group), "") or (Path(group).stem if group else "")
             out.append({
                 "app": app,
                 "name": Path(app).stem,
@@ -205,8 +217,19 @@ class NetPickerBackend(QObject):
                 "status": status,
                 "level": level,
                 "blocked": blocked,
+                "related": related,
+                "group": group,
+                "groupName": group_name,
             })
-        out.sort(key=lambda x: str(x["name"]).lower())
+
+        def _sort_key(x: dict):
+            own = str(x.get("name") or "").lower()
+            if x.get("related"):
+                anchor = (str(x.get("groupName") or "") or Path(str(x.get("group") or "")).stem).lower()
+                return (anchor, 1, own)
+            return (own, 0, own)
+
+        out.sort(key=_sort_key)
         return out
 
     @Property("QVariantList", notify=splitRulesChanged)
@@ -663,9 +686,11 @@ class NetPickerBackend(QObject):
                         raise RuntimeError("没有可用的网卡，请先刷新网卡")
                     split = core.load_rules()
                     blocked = core.load_blocked()
-                    blocked_keys = {core._norm_key(e.get("app", "")) for e in blocked}
-                    added = 0
+                    seen_req: set[str] = set()
+                    added_mains: list[dict] = []
+                    added_related: list[dict] = []
                     removed_block = 0
+                    limited = False
                     for p in raw:
                         app = core.normalize_app_path(p)
                         if not app:
@@ -674,16 +699,25 @@ class NetPickerBackend(QObject):
                             raise RuntimeError(f"文件不存在: {app}")
                         if core._norm_key(app) == core._norm_key(sys.executable):
                             raise RuntimeError("不能绑定 NetPicker 自身")
-                        rule = self._split_rule_for(app, adapter)
-                        split = [r for r in split if core._norm_key(r.get("app", "")) != core._norm_key(app)]
-                        split.append(rule)
                         key = core._norm_key(app)
-                        if key in blocked_keys:
+                        if key in seen_req:
+                            continue
+                        seen_req.add(key)
+                        # Binding a blocked app to a NIC lifts its block group first.
+                        if any(core._norm_key(e.get("app", "")) == key for e in blocked):
                             blocked, removed_entries = core.remove_blocked_cascade(blocked, app)
-                            blocked_keys = {core._norm_key(e.get("app", "")) for e in blocked}
                             removed_block += len(removed_entries)
-                        added += 1
-                    if added == 0:
+                        split, added_rules, _removed_rules, lim = core.add_split_with_related(
+                            split, blocked, app, lambda a: self._split_rule_for(a, adapter),
+                        )
+                        if lim:
+                            limited = True
+                        for r in added_rules:
+                            if r.get("related"):
+                                added_related.append(r)
+                            else:
+                                added_mains.append(r)
+                    if not added_mains:
                         self._post("busy", False)
                         return
                     if split and core.apply_cutoff(split):
@@ -694,11 +728,24 @@ class NetPickerBackend(QObject):
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
                 self._post("refresh_all")
-                msg = f"已绑定 {added} 个应用到 {adapter.get('name')} ({adapter.get('ip')})"
+                main_names = [Path(r.get("app", "")).stem for r in added_mains]
+                rel_names = [Path(r.get("app", "")).stem for r in added_related]
+                nic = f"{adapter.get('name')} ({adapter.get('ip')})"
+                if rel_names:
+                    shown = "、".join(rel_names[:5]) + (" 等" if len(rel_names) > 5 else "")
+                    msg = (f"已绑定 {'、'.join(main_names)} 及 {len(rel_names)} 个关联程序"
+                           f"（{shown}）到 {nic}")
+                else:
+                    msg = f"已绑定 {'、'.join(main_names)} 到 {nic}"
                 if removed_block:
                     msg += f"，并从断网列表恢复 {removed_block} 个"
+                if limited:
+                    msg += f"（受 {core.MAX_RULES} 条规则上限或数量限制，部分关联程序未加入）"
                 self._post("status", msg)
-                self._toast(msg, "success")
+                toast_msg = f"已绑定 {'、'.join(main_names[:2])}{' 等' if len(main_names) > 2 else ''}"
+                if rel_names:
+                    toast_msg += f" 及 {len(rel_names)} 个关联程序"
+                self._toast(toast_msg + " 到目标网卡", "success")
             except Exception as e:
                 self._log_error("add_apps", e)
                 self._post("busy", False)
@@ -711,16 +758,22 @@ class NetPickerBackend(QObject):
             self._post("busy", True)
             try:
                 with self._ops_lock:
-                    key = core._norm_key(app)
-                    split = [r for r in core.load_rules() if core._norm_key(r.get("app", "")) != key]
+                    split, removed = core.remove_split_cascade(core.load_rules(), app)
                     blocked = core.load_blocked()
                     combined = self._apply_lists(split, blocked, push=self._active)
                     n = len(combined)
                 self._post("split", self._split)
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
-                self._post("status", f"已移除绑定: {Path(app).stem}")
-                self._toast(f"已移除绑定: {Path(app).stem}", "info")
+                self._post("refresh_all")
+                base_name = Path(app).stem
+                extra = max(0, len(removed) - 1)
+                if extra:
+                    self._post("status", f"已移除绑定: {base_name} 及 {extra} 个关联程序")
+                    self._toast(f"已移除 {base_name} 及其 {extra} 个关联程序的绑定", "info")
+                else:
+                    self._post("status", f"已移除绑定: {base_name}")
+                    self._toast(f"已移除绑定: {base_name}", "info")
             except Exception as e:
                 self._log_error("remove_app", e)
                 self._post("busy", False)
@@ -735,22 +788,36 @@ class NetPickerBackend(QObject):
                 with self._ops_lock:
                     key = core._norm_key(app)
                     split = core.load_rules()
-                    new_mode = None
+                    target = None
                     for r in split:
                         if core._norm_key(r.get("app", "")) == key:
-                            cur = str(r.get("mode", "compat")).lower()
-                            new_mode = "compat" if cur == "strict" else "strict"
-                            r["mode"] = new_mode
+                            target = r
                             break
-                    if new_mode is None:
+                    if target is None:
                         self._post("busy", False)
                         return
+                    new_mode = "compat" if str(target.get("mode", "compat")).lower() == "strict" else "strict"
+                    extra = 0
+                    if target.get("related"):
+                        target["mode"] = new_mode
+                    else:
+                        # Toggle the main rule together with its auto-added group helpers
+                        # so the whole product uses one consistent mode.
+                        for r in split:
+                            rk = core._norm_key(r.get("app", ""))
+                            if rk == key:
+                                r["mode"] = new_mode
+                            elif r.get("related") and core._norm_key(r.get("group", "")) == key:
+                                r["mode"] = new_mode
+                                extra += 1
                     self._apply_lists(split, core.load_blocked(), push=self._active)
                 self._post("split", self._split)
                 self._post("driver", self._driver_status)
                 self._post("busy", False)
-                self._post("status", f"{Path(app).stem} 已切换为{'严格' if new_mode == 'strict' else '兼容'}模式（需重启应用生效）")
-                self._toast(f"{Path(app).stem} → {'严格' if new_mode == 'strict' else '兼容'}模式", "info")
+                label = "严格" if new_mode == "strict" else "兼容"
+                suffix = f" 及 {extra} 个关联程序" if extra else ""
+                self._post("status", f"{Path(app).stem}{suffix} 已切换为{label}模式（需重启应用生效）")
+                self._toast(f"{Path(app).stem}{suffix} → {label}模式", "info")
             except Exception as e:
                 self._log_error("toggle_mode", e)
                 self._post("busy", False)
@@ -779,7 +846,6 @@ class NetPickerBackend(QObject):
                 with self._ops_lock:
                     blocked = core.load_blocked()
                     split = core.load_rules()
-                    split_keys = {core._norm_key(r.get("app", "")) for r in split}
                     seen_req: set[str] = set()
                     added: list[dict] = []
                     limited = False
@@ -799,7 +865,7 @@ class NetPickerBackend(QObject):
                         seen_req.add(key)
                         # Step 1: add the main entry itself (or keep existing one).
                         out, added_main = core.add_blocked_with_related(
-                            blocked, app, exclude_keys=split_keys, max_related=0,
+                            blocked, app, max_related=0,
                         )
                         combined_len = len(core.merge_rules(split, out))
                         if combined_len > core.MAX_RULES:
@@ -807,20 +873,30 @@ class NetPickerBackend(QObject):
                                 f"规则数量超过驱动上限 {core.MAX_RULES}，请先移除部分断网或分流应用"
                             )
                         # Step 2: bundle helper executables shipped with the same app,
-                        # bounded by the remaining driver rule budget.
+                        # bounded by the remaining driver rule budget.  A helper that
+                        # already has a split rule is still blocked (block wins, net
+                        # rule count stays the same); its split rule resumes after unblock.
                         existing_keys = {core._norm_key(e.get("app", "")) for e in out}
+                        split_keys = {core._norm_key(r.get("app", "")) for r in split}
                         wanted = [
                             r for r in core.find_related_executables(app, limit=core.RELATED_MAX * 2)
                             if core._norm_key(r) not in existing_keys
-                            and core._norm_key(r) not in split_keys
                             and core._norm_key(r) != key
                         ]
                         room = max(0, core.MAX_RULES - combined_len)
-                        take = min(len(wanted), room, core.RELATED_MAX)
+                        take = 0
+                        for rel in wanted:
+                            if take >= core.RELATED_MAX:
+                                break
+                            cost = 0 if core._norm_key(rel) in split_keys else 1
+                            if cost > room:
+                                break
+                            room -= cost
+                            take += 1
                         if take < len(wanted):
                             limited = True
                         out, added_rel = core.add_blocked_with_related(
-                            out, app, exclude_keys=split_keys, max_related=take,
+                            out, app, max_related=take,
                         )
                         blocked = out
                         added.extend(added_main)
@@ -1277,6 +1353,16 @@ class NetPickerBackend(QObject):
              "iface": None, "ifaceName": "以太网 2", "ifLuid": luid, "ipv4": "10.77.0.2",
              "ipv6": None, "proto": "both", "mode": "compat", "enabled": 1,
              "cutoff": 0, "cutoff_v4": 0, "cutoff_v6": 0},
+            {"app": r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe", "target": "10.77.0.2",
+             "iface": None, "ifaceName": "以太网 2", "ifLuid": luid, "ipv4": "10.77.0.2",
+             "ipv6": None, "proto": "both", "mode": "strict", "enabled": 1,
+             "cutoff": 0, "cutoff_v4": 0, "cutoff_v6": 0,
+             "related": True, "group": r"C:\Program Files\Google\Chrome\Application\chrome.exe"},
+            {"app": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge_proxy.exe", "target": "10.77.0.2",
+             "iface": None, "ifaceName": "以太网 2", "ifLuid": luid, "ipv4": "10.77.0.2",
+             "ipv6": None, "proto": "both", "mode": "strict", "enabled": 1,
+             "cutoff": 0, "cutoff_v4": 0, "cutoff_v6": 0,
+             "related": True, "group": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"},
             {"app": r"D:\Games\GameViewer\GameViewer.exe", "target": "10.77.0.2",
              "iface": None, "ifaceName": "以太网 2", "ifLuid": luid, "ipv4": "10.77.0.2",
              "ipv6": None, "proto": "tcp", "mode": "strict", "enabled": 1,

@@ -24,8 +24,8 @@ ApplicationWindow {
 
     readonly property string pageTitle: ["应用分流", "应用断网", "设置"][pageIndex]
     readonly property string pageSubtitle: [
-        "通过 WFP 驱动把指定应用的流量强制绑定到所选网卡，掉线即阻断、绝不回退",
-        "把应用拖入断网列表，立即切断它的全部联网；也可从任意位置手动选择程序",
+        "通过 WFP 驱动把指定应用及关联进程的流量强制绑定到所选网卡，掉线即阻断、绝不回退",
+        "把应用拖入断网列表，自动连同关联进程一并切断联网；也可从任意位置手动选择程序",
         "启动行为、托盘驻留与内核引擎状态"
     ][pageIndex]
 

@@ -256,6 +256,14 @@ Rule {
 > `remove_blocked_cascade`；`netpicker_qt` 断网时自动把关联程序加入同一断网组（`blocked_apps.json`
 > 记录 `related`/`group`，规则预算 32 条不足时优先主程序并提示），拖回主程序时级联恢复；BlockPage
 > 显示“关联”标记与“随 <主程序> 加入”，文案说明关联打包规则。
+>
+> 进度（2026-12-18，分流同样打包关联进程）：`netpicker_core` 新增 `remove_split_cascade` 与
+> `add_split_with_related`；`netpicker_qt._add_paths` 绑定应用时自动把同产品辅助 exe 一并绑定到
+> 当前目标网卡（`rules.json` 规则记录 `related/group`），同一主程序改绑网卡时整组刷新目标，
+> `toggleMode` 主程序同步切换整组模式，`removeApp` 主程序级联删除关联规则；`_block_paths` 对
+> 已在分流里的关联程序同样加入断网（断网优先，解锁后分流恢复）；SplitPage 显示“关联”标记、
+> “随 <主程序> 加入”与分组排序；计数改为“分流/断网应用数（主程序）”+“含 N 个关联”，规则上限
+> 仍为 32 条（不足时优先保障主程序并提示）。
 
 ---
 
