@@ -1,8 +1,8 @@
-# NetPicker
+# NetPicker — Windows 按应用分流与断网工具（WFP 内核驱动）
 
 **简体中文** | [English](README.en.md) | [日本語](README.ja.md)
 
-Windows 平台基于 **WFP（Windows Filtering Platform）内核驱动** 的按应用分流与断网工具：为不同应用指定出口网卡，规则在内核层生效；目标网卡不可用时 fail-closed 直接阻断，绝不回落到默认网卡。界面使用 PySide6 + Qt Quick（FluentWinUI3 深色主题）。
+Windows 平台基于 **WFP（Windows Filtering Platform）内核驱动** 的按应用分流与断网工具：为不同应用指定出口网卡，规则在内核层生效；目标网卡不可用时 fail-closed 直接阻断，绝不回落到默认网卡。界面使用 PySide6 + Qt Quick（FluentWinUI3 深色主题）。可作为 ForceBindIP 的开源替代方案。
 
 > 当前为 **测试签名版**：驱动未经过 Microsoft 正式签名/WHQL，仅适合个人或内部测试机器使用；安装前需要关闭 Secure Boot 并开启 Windows 测试模式。详见[安全说明与已知限制](#安全说明与已知限制)。
 

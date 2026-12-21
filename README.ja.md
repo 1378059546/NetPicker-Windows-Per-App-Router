@@ -1,8 +1,8 @@
-# NetPicker
+# NetPicker — Windows アプリ別ルーティング＆ネット遮断ツール（WFP カーネルドライバー）
 
 [简体中文](README.md) | [English](README.en.md) | **日本語**
 
-Windows 向けの **WFP（Windows Filtering Platform）カーネルドライバー** によるアプリ単位の振り分け・ネット遮断ツールです。アプリごとに出口 NIC を指定でき、ルールはカーネル層で適用されます。対象 NIC が利用できない場合は **fail-closed**（遮断）となり、デフォルトルートへフォールバックしません。GUI は PySide6 + Qt Quick（`FluentWinUI3` ダークテーマ）で実装されています。
+Windows 向けの **WFP（Windows Filtering Platform）カーネルドライバー** によるアプリ単位の振り分け・ネット遮断ツールです。アプリごとに出口 NIC を指定でき、ルールはカーネル層で適用されます。対象 NIC が利用できない場合は **fail-closed**（遮断）となり、デフォルトルートへフォールバックしません。GUI は PySide6 + Qt Quick（`FluentWinUI3` ダークテーマ）で実装されています。ForceBindIP のオープンソース代替です。
 
 > 本ビルドは **テスト署名版** です。ドライバーは Microsoft の正式署名/WHQL 認証を受けておらず、個人または社内のテスト環境専用です。インストール前に Secure Boot を無効化し、Windows のテストモードを有効にする必要があります。詳細は[セキュリティと既知の制限](#セキュリティと既知の制限)を参照してください。
 

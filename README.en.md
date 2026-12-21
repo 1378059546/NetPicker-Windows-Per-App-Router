@@ -1,8 +1,8 @@
-# NetPicker
+# NetPicker — Windows Per-App Split Routing & Network Blocker (WFP)
 
 [简体中文](README.md) | **English** | [日本語](README.ja.md)
 
-A Windows per-app split-routing and internet-cutoff tool powered by a **WFP (Windows Filtering Platform) kernel driver**: bind different applications to a specific outbound NIC while rules are enforced in the kernel. If the target NIC is unavailable the app is **fail-closed** (blocked) and never falls back to the default route. The GUI is built with PySide6 + Qt Quick (`FluentWinUI3` dark theme).
+A Windows per-app split-routing and internet-cutoff tool powered by a **WFP (Windows Filtering Platform) kernel driver**: bind different applications to a specific outbound NIC while rules are enforced in the kernel. If the target NIC is unavailable the app is **fail-closed** (blocked) and never falls back to the default route. The GUI is built with PySide6 + Qt Quick (`FluentWinUI3` dark theme). It is an open-source ForceBindIP alternative.
 
 > This is a **test-signed build**: the driver is not officially signed/WHQL-certified by Microsoft and is intended only for personal or internal test machines. Secure Boot must be disabled and Windows test signing enabled before installation. See [Security & known limitations](#security--known-limitations).
 
