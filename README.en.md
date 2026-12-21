@@ -233,20 +233,17 @@ NetPicker/
 ├─ netpicker_main.py         # Qt GUI entry, single instance, elevation, --demo/--screenshot
 ├─ netpicker_qt.py           # Qt Quick backend (properties/slots, sampling, tray, rule push)
 ├─ netpicker_core.py         # Rule/block persistence, merging, related scan, watchdog
-├─ adapters.py / launcher.py / relay.py
+├─ adapters.py / launcher.py # NIC enumeration and .lnk shortcut resolution
 ├─ qml/                      # Main.qml, pages/, components/ (AppPicker, NpCard, ...)
 ├─ driver/                   # WFP callout driver (driver.c/callout.c/.inf/.vcxproj)
 ├─ tools/rulectl/            # rulectl.py and wfp_setup.c/exe
-├─ tools/npfilter/           # Small filter helper
-├─ monitor/                  # TCP ESTATS and sampling modules
+├─ monitor/                  # TCP ESTATS statistics module
 ├─ scripts/                  # Driver build/install/uninstall scripts
 ├─ packaging/NetPicker.spec  # PyInstaller spec
 ├─ requirements.txt          # Python runtime dependencies
-├─ docs/                     # Design docs, compatibility matrix, build notes
-└─ assets/                   # App icon and legacy ForceBindIP assets
+├─ docs/                     # WFP design docs, compatibility matrix, build notes
+└─ assets/                   # App icon
 ```
-
-> `main.py` / `app.py` / `monitor/ui.py` are the legacy ForceBindIP-based Tkinter launcher prototype, not the current WFP + Qt Quick app. The current entry point is `netpicker_main.py`.
 
 ## FAQ
 
@@ -297,12 +294,10 @@ A: UWP / AppContainer package-family matching is not implemented and such apps a
 - [docs/wfp-plan.md](docs/wfp-plan.md) — WFP plan and overall design
 - [docs/wfp-compat-matrix.md](docs/wfp-compat-matrix.md) — compatibility matrix, implementation notes and verification records
 - [docs/wfp-poc0-build.md](docs/wfp-poc0-build.md) — driver build, install and debugging
-- [docs/design-monitor.md](docs/design-monitor.md) — monitor module design (ESTATS etc.)
-- [docs/design-app-family.md](docs/design-app-family.md) — related-process/app-family design
 
 ## License
 
-Project code is licensed under the MIT License; see [`LICENSE`](LICENSE). Legacy ForceBindIP assets under `assets/` remain copyright of their original author (r1ch.net); other third-party components follow their own licenses.
+Project code is licensed under the MIT License; see [`LICENSE`](LICENSE). Third-party components (PySide6, psutil, pywin32, etc.) follow their own licenses.
 
 ---
 

@@ -6,20 +6,23 @@ __pycache__/
 .venv/
 venv/
 
-# 构建产物
+# Build outputs and local packages
 build/
 dist/
 *.spec
 !packaging/NetPicker.spec
 
-# 本地/临时文件
+# Compiler intermediates
+*.obj
+*.pdb
+*.i
+
+# Local host backups and runtime state
+backup/
+config.json
+
+# Local / temporary files
 *.bak
 *.bak_*
 *.tmp
 *.log
-config.json
-
-# 一次性取证脚本（poc/socks_relay.py 是原型，保留入库）
-poc/tmp_*.py
-poc/verify_*.py
-poc/_*

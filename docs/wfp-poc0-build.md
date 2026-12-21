@@ -25,12 +25,9 @@ Expected output (typical):
 
 ## Install / Start (test VM)
 
-Run elevated PowerShell:
-
-```powershell
-cd D:\software\NetPicker
-.\scripts\poc0-install.ps1 -Config Debug -Platform x64
-```
+Ensure BFE is running (`sc query BFE`) and test signing is enabled, then run the elevated commands in the
+Runtime section below (or use `1-安装测试版.cmd` from a release/friend package, which imports the test
+certificate, creates the services and starts the GUI).
 
 ## Verify
 
@@ -53,10 +50,8 @@ PoC-0 uses `KdPrintEx` (DbgPrint). View with:
 
 ## Uninstall
 
-```powershell
-cd D:\software\NetPicker
-.\scripts\poc0-uninstall.ps1
-```
+Stop and delete the `NetPickerWfpAgent` / `NetPickerWfpPoc0` services (for example with
+`wfp_setup.exe uninstall-service`, `sc stop` / `sc delete`), and restore Secure Boot / test signing as needed.
 
 ## PoC-2 / PoC-3 build (actual working path)
 

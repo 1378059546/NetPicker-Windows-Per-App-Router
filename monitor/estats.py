@@ -1,6 +1,6 @@
 """Windows iphlpapi 的 ctypes 绑定：TCP ESTATS 字节统计 + 路由/网卡索引查询。
 
-设计依据见 `docs/design-monitor.md` §1.3 / §1.5，均为本机实测结论：
+均为本机实测结论：
 - GetPerTcpConnectionEStats 真实签名为 11 参数（Rw/Ros/Rod 各带 version+size）；
 - 本机 Win11 26200 的 Data ROD 结构为 96 字节，旧系统为 56 字节（运行时探测）；
 - 未 enable 时 Get 返回 0 但内容是垃圾，因此每次读取前都先 enable，并做量级闸门。

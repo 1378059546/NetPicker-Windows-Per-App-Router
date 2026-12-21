@@ -31,7 +31,6 @@ a = Analysis(
         "PySide6.QtQuick",
         "PySide6.QtQml",
         "PySide6.QtQuickControls2",
-        "relay",
     ],
     hookspath=[],
     hooksconfig={},

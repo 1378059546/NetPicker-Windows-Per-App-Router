@@ -233,20 +233,17 @@ NetPicker/
 ├─ netpicker_main.py         # Qt GUI エントリ、単一インスタンス、管理者再起動、--demo/--screenshot
 ├─ netpicker_qt.py           # Qt Quick バックエンド（プロパティ/スロット、サンプリング、トレイ、ルール適用）
 ├─ netpicker_core.py         # ルール/遮断の永続化、統合、関連プロセス走査、ウォッチドッグ
-├─ adapters.py / launcher.py / relay.py
+├─ adapters.py / launcher.py # NIC 列挙と .lnk ショートカット解決
 ├─ qml/                      # Main.qml、pages/、components/（AppPicker、NpCard など）
 ├─ driver/                   # WFP callout ドライバー（driver.c/callout.c/.inf/.vcxproj）
 ├─ tools/rulectl/            # rulectl.py と wfp_setup.c/exe
-├─ tools/npfilter/           # 小規模フィルターヘルパー
-├─ monitor/                  # TCP ESTATS とサンプリングモジュール
+├─ monitor/                  # TCP ESTATS 統計モジュール
 ├─ scripts/                  # ドライバービルド・インストール・アンインストールスクリプト
 ├─ packaging/NetPicker.spec  # PyInstaller 設定
 ├─ requirements.txt          # Python 実行依存
-├─ docs/                     # 設計文書、互換性マトリックス、ビルド文書
-└─ assets/                   # アプリアイコンと旧 ForceBindIP リソース
+├─ docs/                     # WFP 設計文書、互換性マトリックス、ビルド文書
+└─ assets/                   # アプリアイコン
 ```
-
-> `main.py` / `app.py` / `monitor/ui.py` などは旧 ForceBindIP ベースの Tkinter ランチャープロトタイプであり、現在の WFP + Qt Quick アプリではありません。現在のエントリーポイントは `netpicker_main.py` です。
 
 ## よくある質問
 
@@ -297,12 +294,10 @@ A：UWP / AppContainer のパッケージファミリー照合は未実装で、
 - [docs/wfp-plan.md](docs/wfp-plan.md) — WFP 方針と全体設計
 - [docs/wfp-compat-matrix.md](docs/wfp-compat-matrix.md) — 互換性マトリックス、実装詳細、検証記録
 - [docs/wfp-poc0-build.md](docs/wfp-poc0-build.md) — ドライバーのビルド、インストール、デバッグ
-- [docs/design-monitor.md](docs/design-monitor.md) — 監視モジュール設計（ESTATS など）
-- [docs/design-app-family.md](docs/design-app-family.md) — 関連プロセス/アプリファミリー設計
 
 ## ライセンス
 
-プロジェクトのコードは MIT ライセンスです（[`LICENSE`](LICENSE) 参照）。`assets/` 内の旧 ForceBindIP リソースの著作権は原作者（r1ch.net）に帰属します。その他のサードパーティコンポーネントはそれぞれのライセンスに従います。
+プロジェクトのコードは MIT ライセンスです（[`LICENSE`](LICENSE) 参照）。サードパーティコンポーネント（PySide6、psutil、pywin32 など）はそれぞれのライセンスに従います。
 
 ---
 

@@ -233,20 +233,17 @@ NetPicker/
 ├─ netpicker_main.py         # Qt GUI 入口、单实例、管理员重启、--demo/--screenshot
 ├─ netpicker_qt.py           # Qt Quick 后端（属性/槽、采样、托盘、规则下发）
 ├─ netpicker_core.py         # 规则/断网持久化、合并、关联进程扫描、看门狗
-├─ adapters.py / launcher.py / relay.py
+├─ adapters.py / launcher.py # 网卡枚举与 .lnk 快捷方式解析
 ├─ qml/                      # Main.qml、pages/、components/（AppPicker、NpCard 等）
 ├─ driver/                   # WFP callout 驱动（driver.c/callout.c/.inf/.vcxproj）
 ├─ tools/rulectl/            # rulectl.py 与 wfp_setup.c/exe
-├─ tools/npfilter/           # 小型过滤器辅助工具
-├─ monitor/                  # TCP ESTATS 与采样模块
+├─ monitor/                  # TCP ESTATS 统计模块
 ├─ scripts/                  # 驱动构建、安装与卸载脚本
 ├─ packaging/NetPicker.spec  # PyInstaller 打包配置
 ├─ requirements.txt          # Python 运行依赖
-├─ docs/                     # 设计文档、兼容性矩阵、构建文档
-└─ assets/                   # 应用图标及旧版 ForceBindIP 资源
+├─ docs/                     # WFP 设计文档、兼容性矩阵、构建文档
+└─ assets/                   # 应用图标
 ```
-
-> `main.py` / `app.py` / `monitor/ui.py` 等是早期基于 ForceBindIP 的 Tkinter 启动器原型，不属于当前 WFP + Qt Quick 主程序；当前主程序入口为 `netpicker_main.py`。
 
 ## 常见问题
 
@@ -297,12 +294,10 @@ A：UWP / AppContainer 包身份匹配尚未实现，且不在自动添加列表
 - [docs/wfp-plan.md](docs/wfp-plan.md) — WFP 方案与总体设计
 - [docs/wfp-compat-matrix.md](docs/wfp-compat-matrix.md) — 兼容性矩阵、实现细节与验证记录
 - [docs/wfp-poc0-build.md](docs/wfp-poc0-build.md) — 驱动构建、安装与调试
-- [docs/design-monitor.md](docs/design-monitor.md) — 监控模块设计（ESTATS 等）
-- [docs/design-app-family.md](docs/design-app-family.md) — 关联进程/应用族设计
 
 ## 许可证
 
-本项目代码采用 MIT 许可证，详见 [`LICENSE`](LICENSE)。旧版 `assets/` 中的 ForceBindIP 资源版权归原作者（r1ch.net）所有；其他第三方组件遵循各自许可证。
+本项目代码采用 MIT 许可证，详见 [`LICENSE`](LICENSE)。第三方组件（PySide6、psutil、pywin32 等）遵循各自许可证。
 
 ---
 

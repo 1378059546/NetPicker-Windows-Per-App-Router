@@ -1,33 +1,30 @@
-# NetPickerWfp Driver (PoC-0 skeleton)
+# NetPickerWfp Driver
 
-This directory contains the **PoC-0** WFP callout driver skeleton for NetPicker.
+Kernel-mode Windows Filtering Platform (WFP) callout driver for NetPicker.
 
-## What PoC-0 does
+## Responsibilities
 
-- Creates a control device: `\\.\NetPickerWfp`
-- Handles minimal IOCTLs:
-  - `IOCTL_NETPICKER_GET_VERSION`
-  - `IOCTL_NETPICKER_GET_STATUS`
-  - `IOCTL_NETPICKER_SET_RULES` (stub)
-  - `IOCTL_NETPICKER_CLEAR_RULES` (stub)
-- Registers WFP provider/sublayer/callouts/filters for:
-  - `FWPM_LAYER_ALE_BIND_REDIRECT_V4`
-  - `FWPM_LAYER_ALE_BIND_REDIRECT_V6`
-- Classify callbacks currently **observe only** (PERMIT + hit counters).
-
-## What PoC-1 must add next
-
-- Parse rule set from IOCTL and store versioned rule table.
-- Match by normalized AppID/path.
-- In bind-redirect v4 classify: rewrite local address to target NIC IPv4 when wildcard-bound.
-- Add safe handling for existing non-wildcard binds, loopback exemption, and fail-open/closed mode.
-- Tighten device ACL (currently permissive for PoC).
+- Exposes the control device `\\.\NetPickerWfp` with IOCTLs for version/status queries and rule push/clear (`NETPICKER_IOCTL_*` in `shared/netpicker_wfp_shared.h`).
+- Registers ALE callouts/filters for:
+  - `ALE_BIND_REDIRECT_V4/V6` (UDP bind rewriting)
+  - `ALE_CONNECT_REDIRECT_V4/V6` (TCP source-address rewriting)
+  - `ALE_AUTH_CONNECT_V4/V6` (fail-closed blocking and per-app cut-off)
+  - outbound guard (prevents bound traffic leaking through other NICs)
+- Accepts up to 32 rules per rule set and aborts tracked flows for blocked apps with `FwpsFlowAbort0`.
 
 ## Files
 
-- `driver.c` / `driver.h` - KMDF entry, control device, IOCTLs
-- `callout.c` - WFP registration and classify callbacks
-- `NetPickerWfp.inf` - install INF (WFPCALLOUTS class)
-- `NetPickerWfp.vcxproj` - VS/WDK project
+- `driver.c` / `driver.h` — KMDF entry, control device, IOCTLs and rule storage.
+- `callout.c` — WFP provider/sublayer/callout/filter registration and classify callbacks.
+- `NetPickerWfp.inf` / `NetPickerWfp.vcxproj` — driver package metadata and VS project.
+- `../shared/netpicker_wfp_shared.h` — shared IOCTL and rule structures.
 
-See `../docs/wfp-poc0-build.md` for build/test steps.
+## Build and install
+
+See [`../docs/wfp-poc0-build.md`](../docs/wfp-poc0-build.md). A quick build path is:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-poc0.ps1
+```
+
+The driver is test-signed; Secure Boot must be disabled and Windows test signing enabled on the target machine.

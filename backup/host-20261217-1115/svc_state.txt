@@ -1,7 +1,0 @@
-﻿
-Status   Name               DisplayName                           
-------   ----               -----------                           
-Running  NetPickerWfpAgent  NetPicker WFP Agent                   
-Running  NetPickerWfpPoc0   NetPickerWfpPoc0                      
-
-
