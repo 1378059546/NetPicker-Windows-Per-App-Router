@@ -261,6 +261,8 @@ class NetPickerBackend(QObject):
             return
         self._language = new_lang
         i18n_mod.set_language(new_lang)
+        if self._demo:
+            self._localize_demo(new_lang)
         if not self._demo:
             try:
                 settings = core.load_settings()
@@ -1576,6 +1578,61 @@ class NetPickerBackend(QObject):
                 self._post("error", self._t("恢复失败: {e}", e=e))
         threading.Thread(target=work, daemon=True).start()
 
+    _DEMO_LABELS = {
+        "zh-CN": {
+            "usb": "以太网 2", "eth": "以太网", "usb_desc": "USB4 Type-C 2.5GbE 网卡",
+            "wired": "有线", "wechat": "微信", "dingtalk": "钉钉",
+        },
+        "en": {
+            "usb": "Ethernet 2", "eth": "Ethernet", "usb_desc": "USB4 Type-C 2.5GbE adapter",
+            "wired": "Wired", "wechat": "WeChat", "dingtalk": "DingTalk",
+        },
+        "ja": {
+            "usb": "イーサネット 2", "eth": "イーサネット", "usb_desc": "USB4 Type-C 2.5GbE アダプター",
+            "wired": "有線", "wechat": "WeChat", "dingtalk": "DingTalk",
+        },
+    }
+
+    def _localize_demo(self, lang: str) -> None:
+        """Keep demo NIC/app names consistent with the selected UI language."""
+        labels = self._DEMO_LABELS.get(lang) or self._DEMO_LABELS["en"]
+        names = {"demo-usb": labels["usb"], "demo-eth": labels["eth"]}
+        for a in self._adapters:
+            aid = str(a.get("id") or "")
+            if aid in names:
+                a["name"] = names[aid]
+            if aid == "demo-usb":
+                a["description"] = labels["usb_desc"]
+            elif aid == "demo-eth":
+                a["kindLabel"] = labels["wired"]
+        ip_to_name = {a.get("ip"): a.get("name") for a in self._adapters}
+        for r in self._split:
+            target = r.get("target")
+            if target in ip_to_name and ip_to_name[target]:
+                r["ifaceName"] = ip_to_name[target]
+        app_names = {
+            r"C:\Program Files\Tencent\WeChat\WeChat.exe": labels["wechat"],
+            r"C:\Program Files\DingTalk\DingTalk.exe": labels["dingtalk"],
+        }
+        for app in self._installed_apps:
+            nm = app_names.get(str(app.get("path") or ""))
+            if nm:
+                app["name"] = nm
+        self._app_catalog = core.build_app_catalog(self._installed_apps, self._running_apps)
+        base_totals = {
+            "demo-usb": {"up": 1482000000, "down": 9360000000},
+            "demo-eth": {"up": 421000000, "down": 2130000000},
+        }
+        self._nic_totals = {
+            str(a.get("name")): dict(base_totals[str(a.get("id"))])
+            for a in self._adapters
+            if str(a.get("id") or "") in base_totals
+        }
+        self.adaptersChanged.emit()
+        self.appCatalogChanged.emit()
+        self.trafficChanged.emit()
+        self.splitRulesChanged.emit()
+
     def _seed_demo(self) -> None:
         """Static sample state for UI screenshots without touching WFP."""
         import math
@@ -1700,6 +1757,7 @@ class NetPickerBackend(QObject):
         }
         self._chart_app = ""
         self._app_catalog = core.build_app_catalog(self._installed_apps, self._running_apps)
+        self._localize_demo(self._language)
 
 
 def create_backend() -> NetPickerBackend:

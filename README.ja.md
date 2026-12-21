@@ -35,15 +35,15 @@ Windows 向けの **WFP（Windows Filtering Platform）カーネルドライバ�
 
 ## スクリーンショット
 
-![振り分け](docs/images/screenshot-split.png)
+![振り分け](docs/images/ja/screenshot-split.png)
 
 *振り分け画面：選択中の対象 NIC のアプリのみ表示。「アプリを追加」は一覧カードのヘッダーにあり、関連プロセスは「N 関連」に折りたたまれます。*
 
-![アプリ選択](docs/images/screenshot-picker.png)
+![アプリ選択](docs/images/ja/screenshot-picker.png)
 
 *アプリ選択：左側で検索・フィルター・複数選択、右側で選択済みを確認。システム標準のファイル選択ダイアログも利用可能。*
 
-![アプリ遮断](docs/images/screenshot-block.png)
+![アプリ遮断](docs/images/ja/screenshot-block.png)
 
 *アプリ遮断：実行中のアプリを右側へドラッグ、または「アプリを選択」/「手動選択」から追加。*
 
