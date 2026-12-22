@@ -3,6 +3,21 @@
 static UNICODE_STRING g_DeviceName = RTL_CONSTANT_STRING(NETPICKER_WFP_DEVICE_NAME);
 static UNICODE_STRING g_DosName = RTL_CONSTANT_STRING(NETPICKER_WFP_DOS_NAME);
 
+static NTSTATUS NpAllocateRuleTable(_Inout_ PNP_DEVICE_CONTEXT Ctx)
+{
+    if (Ctx->Rules) {
+        return STATUS_SUCCESS;
+    }
+    Ctx->Rules = (NP_RULE_ENTRY*)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(NP_RULE_ENTRY) * NETPICKER_MAX_RULES,
+        NETPICKER_WFP_POOL_TAG);
+    if (!Ctx->Rules) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS NpCreateControlDevice(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE* DeviceOut, _Out_ PNP_DEVICE_CONTEXT* CtxOut)
 {
     NTSTATUS status;
@@ -42,6 +57,11 @@ static NTSTATUS NpCreateControlDevice(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE* De
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->WdfDevice = device;
     ctx->HardcodedEnabled = FALSE;
+    status = NpAllocateRuleTable(ctx);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(device);
+        return status;
+    }
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
@@ -195,6 +215,10 @@ NTSTATUS NpEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->WdfDevice = device;
     ctx->HardcodedEnabled = FALSE; /* PoC-1 will toggle via IOCTL/config */
+    status = NpAllocateRuleTable(ctx);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
@@ -241,6 +265,10 @@ VOID NpEvtDeviceCleanup(_In_ WDFOBJECT Object)
     PNP_DEVICE_CONTEXT ctx = NpGetDeviceContext(device);
     KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: device cleanup\n"));
     NpWfpUnregister(ctx);
+    if (ctx->Rules) {
+        ExFreePoolWithTag(ctx->Rules, NETPICKER_WFP_POOL_TAG);
+        ctx->Rules = NULL;
+    }
 }
 
 VOID NpEvtIoDeviceControl(
@@ -347,7 +375,7 @@ VOID NpEvtIoDeviceControl(
                 }
             }
         }
-        RtlZeroMemory(ctx->Rules, sizeof(ctx->Rules));
+        RtlZeroMemory(ctx->Rules, sizeof(NP_RULE_ENTRY) * NETPICKER_MAX_RULES);
         ctx->RuleCount = 0;
         for (i = 0; i < in->ruleCount; i++) {
             if (rules[i].structSize != sizeof(NETPICKER_RULE_V1)) continue;
@@ -399,7 +427,7 @@ VOID NpEvtIoDeviceControl(
     }
     case IOCTL_NETPICKER_CLEAR_RULES:
         WdfSpinLockAcquire(ctx->RuleLock);
-        RtlZeroMemory(ctx->Rules, sizeof(ctx->Rules));
+        RtlZeroMemory(ctx->Rules, sizeof(NP_RULE_ENTRY) * NETPICKER_MAX_RULES);
         RtlZeroMemory(ctx->StaleV4, sizeof(ctx->StaleV4));
         RtlZeroMemory(ctx->StaleV6, sizeof(ctx->StaleV6));
         ctx->StaleV4Count = 0;

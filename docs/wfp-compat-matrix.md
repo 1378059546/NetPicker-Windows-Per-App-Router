@@ -245,7 +245,7 @@
 
 实现：
 - 驱动（`driver/callout.c` / `driver.c` / `driver.h`）：`SET_RULES` 接受零目标 strict 规则（`ifLuid=0`、v4/v6 目标为 0），`ALE_AUTH_CONNECT_V4/V6` 对零目标规则命中即 `FWP_ACTION_BLOCK`（新 TCP 连接被拒、新 UDP 首包被阻断）；`NpAbortBlockedFlows` 使用 `FwpsFlowAbort0` 对已跟踪的既有 TCP/UDP 流按应用中止；规则计数/状态统计正常。构建产物 `build\poc0\NetPickerWfp.sys` SHA256 前缀 `64F3C30C8C3EA1AF`。
-- 用户态：`netpicker_core.py`（规则/断网持久化，`C:\ProgramData\NetPicker\blocked_apps.json`；`merge_rules` 将分流规则与断网零目标规则合并、上限 32 条、同应用以断网优先；看门狗 180ms；`TrayIcon`；`NetPickerAutostart` 计划任务 `--minimized`；网卡/IP 变化 `apply_cutoff` 自动跟随新主 IP）；`netpicker_qt.py`（`NetPickerBackend` 属性/槽；`QFileDialog` 2026-12-19 起恢复系统原生对话框，图标提取改用 `SHGetFileInfoW` + `QImage.fromHICON`，见下文）；`netpicker_main.py`（入口、QML 资源查找、管理员重启、单实例互斥 `Global\NetPickerGuiSingleton_v1`）；`qml/`（Qt Quick 界面，`SparkChart` 自绘曲线，不依赖 QtCharts）。
+- 用户态：`netpicker_core.py`（规则/断网持久化，`C:\ProgramData\NetPicker\blocked_apps.json`；`merge_rules` 将分流规则与断网零目标规则合并、上限 512 条、同应用以断网优先；看门狗 180ms；`TrayIcon`；`NetPickerAutostart` 计划任务 `--minimized`；网卡/IP 变化 `apply_cutoff` 自动跟随新主 IP）；`netpicker_qt.py`（`NetPickerBackend` 属性/槽；`QFileDialog` 2026-12-19 起恢复系统原生对话框，图标提取改用 `SHGetFileInfoW` + `QImage.fromHICON`，见下文）；`netpicker_main.py`（入口、QML 资源查找、管理员重启、单实例互斥 `Global\NetPickerGuiSingleton_v1`）；`qml/`（Qt Quick 界面，`SparkChart` 自绘曲线，不依赖 QtCharts）。
 - 拖放：内部拖拽为 QML `Drag.Automatic` + `text/plain` 的 `np:block:`/`np:unblock:` 标记；外部文件 URL 由后端 `_urls_to_paths` 转为本地路径；`BlockPage.qml` 的 DropArea 同时接受外部 URL（`Qt.CopyAction`）与内部拖拽（`Qt.MoveAction`）。
 - 打包：`build/gui-spec/NetPicker.spec` 打包 `qml/`、`assets/FBI.ico` 与 PySide6 `qml/` 模块；冻结产物 `build\gui-dist\NetPicker.exe` SHA256 前缀 `BDD4E17B46F669F6`（174,845,340 字节），部署到 `dist\NetPicker-v2\NetPicker.exe` 与 `dist\NetPickerWFP\NetPicker.exe`。
 
@@ -347,6 +347,14 @@
 
 宿主机验证后状态（2026-12-19 11:45）：驱动保持 `64F3C30C8C3EA1AF`，`NetPickerWfpPoc0` / `NetPickerWfpAgent` Running；GUI 更新为 `B931363D82B8FE3A36307774A54CECE1510AD83837181ECE52E62531DE14D4B7`（174,895,381 字节），同步到 `dist\NetPicker-v2`、`dist\NetPickerWFP`、`build\friend_pkg\NetPicker`；旧 exe/状态备份 `backup\host-20261219-1143\`；`rules.json` 19 条分流 + `blocked_apps.json` 13 条断网合并 32 条，`RuleSetV1` 头 `ruleCount=0x20(32)`；好友包 `dist\NetPicker-friend-test.zip` 已重建（181,493,524 字节，SHA256 前缀 `BC4B083BA1DC51C3`，桌面副本更新）；README 三语言文档与使用说明/朋友安装指南已补充界面语言切换说明。
 
+### 规则上限 32 → 512 升级（2026-12-22，VM + 宿主机）
+
+- 驱动：`NETPICKER_MAX_RULES` 提升到 512，内核规则表与断网中止匹配暂存数组改为按需池分配（`ExAllocatePool2`）；用户态 `rulectl.MAX_RULES` / `netpicker_core.MAX_RULES` 同步为 512，分流与断网仍共享预算且断网优先。
+- VM 容量边界：33 条推送成功，`RuleSetV1` 长度 36,184；512 条推送成功，`RuleSetV1` 长度 561,168（`16 + 512 × 1096`）、`count=512`；用户态 513 条被拒 `too many rules: 513 (max 512)`；绕过用户态直接 IOCTL 推 513 条被驱动拒绝 `err=87`，驱动保留原 512 条；清空后 `rulesLoaded=0`，注册表值移除。
+- VM 功能回归（新驱动 `B79D16DC7B1DDC3A`）：512 条规则下严格分流（`packetsRewritten 0→1`，NIC2 发送计数增加）、断网连接被拒 `10013` 且 `packetsBlocked +1`、既有连接被中止 `10054`、失效 LUID fail-closed `10013`、清空后直连恢复；写入 512 条后优雅重启，服务自动运行并回放 `rulesLoaded=1` / `count=512`，python 分流规则继续生效。
+- VM GUI 冒烟（新冻结 exe `7E13EDF9AEC98457`）：预置 50 条规则（40 分流 + 10 断网，超过旧上限 32）启动后全部加载，`RuleSetV1 count=50`，第 40 位 python 规则功能生效，托盘退出后清理规则与注册表回放；预置 523 条时启动被拒并写入 `gui.log`，驱动保持 `rulesLoaded=0`，进程可正常退出。VM 为 session 0 无交互桌面（窗口 `vis=0`），图形渲染未人工目视确认。
+- 宿主机（2026-12-22 11:17）：驱动 `B79D16DC7B1DDC3A`、冻结 exe `7E13EDF9AEC98457`；`rules.json` 新增 `opencode.exe` 严格分流规则（目标 `192.168.100.100` / USB），与 13 条断网合并 33 条，`RuleSetV1` 长度 36,184、`count=33`；`opencode` 进程观测到 `192.168.100.100:443` 已建立连接，常规直连 `223.5.5.5` 与 GitHub API 正常。好友包重建为 181,444,424 字节（SHA256 前缀 `FD6317EF98FA7628`），内含新 exe、新驱动、512 版 `rulectl.exe`（`F850B1F15362819C`）与更新后的使用说明。
+
 ## 关键实现说明（影响可用性）
 
 - `ALE_BIND_REDIRECT` 需要 **可写层数据**：使用 `FwpsAcquireClassifyHandle0` + `FwpsAcquireWritableLayerDataPointer0` + `FwpsApplyModifiedLayerData0`。直接写 `LayerData` 不生效（已修复）。
@@ -357,8 +365,8 @@
 - 服务化：`wfp_setup.exe install-service` 注册 `NetPickerWfpAgent`（LocalSystem、自动启动、依赖驱动服务），服务内保持动态 BFE 会话（注册 8 个 callout + 8 个 filter）并在 BFE 重启后自愈；规则表同时持久化到 `HKLM\SOFTWARE\NetPicker\RuleSetV1`，开机自动重放（回放失败每 2s 重试，直到驱动设备就绪）。
 - 匹配支持：文件名（大小写不敏感）或完整路径/路径后缀匹配（兼容 `C:\...` 与 `\Device\HarddiskVolume...\...` 形态的后缀比对）；`*` 仅用于调试。
 - 规则控制面：`rulectl.py add-rule/remove-rule/list-rules/refresh`，状态在 `%ProgramData%\NetPicker\rules.json`；`refresh` 重新解析接口别名对应的 IPv4（NIC 变更后手动触发）。
-- 当前规则来源：`SET_RULES`（最多 32 条，首条命中即应用）+ `SET_TARGET_V4`（PoC-1 兼容回退）。
-- `wfp_setup.exe` 需与驱动同版本重建：新增 connect redirect / ALE_AUTH_CONNECT / outbound guard 的 callout/filter 注册；旧版 `wfp_setup.exe` 只挂 bind 层。断网规则为零目标 strict 规则（`ifLuid=0`、v4/v6 目标 0），与分流规则共用 `SET_RULES`（上限 32 条），驱动在 `ALE_AUTH_CONNECT` 阻断新流并用 `FwpsFlowAbort0` 中止已跟踪的既有流。
+- 当前规则来源：`SET_RULES`（最多 512 条，首条命中即应用）+ `SET_TARGET_V4`（PoC-1 兼容回退）。
+- `wfp_setup.exe` 需与驱动同版本重建：新增 connect redirect / ALE_AUTH_CONNECT / outbound guard 的 callout/filter 注册；旧版 `wfp_setup.exe` 只挂 bind 层。断网规则为零目标 strict 规则（`ifLuid=0`、v4/v6 目标 0），与分流规则共用 `SET_RULES`（上限 512 条），驱动在 `ALE_AUTH_CONNECT` 阻断新流并用 `FwpsFlowAbort0` 中止已跟踪的既有流。
 
 ## 待测矩阵（未完成）
 
@@ -386,6 +394,6 @@
 - connect 级重定向仅 TCP；UDP 出口依赖 bind（显式 bind 需 `strict`）。
 - 无 UWP/AppContainer 包身份匹配（`MATCH_UWP_PFN` 结构已预留，未实现）；UWP 真实校验需要交互桌面。
 - 未做签名/发布级安装包（当前 test-sign + 手工 `sc create` + `install-service`）；IOCTL 安全描述符仍为 PoC 宽松策略。
-- 应用断网的“既有流中止”仅覆盖驱动已跟踪的流（建立/授权时记入流表）；已存在但未被跟踪的 UDP 流可能要到下一次首包/授权才被阻断；断网列表与分流规则合计上限 32 条。
+- 应用断网的“既有流中止”仅覆盖驱动已跟踪的流（建立/授权时记入流表）；已存在但未被跟踪的 UDP 流可能要到下一次首包/授权才被阻断；断网列表与分流规则合计上限 512 条。
 - Qt GUI 的拖拽/对话框交互已在宿主机通过真实鼠标事件与源码全量测试验证（VM 无交互桌面），未在 VM session 0 中自动化；VM 验证覆盖驱动零目标规则阻断、既有流中止、解除恢复与持久化合并逻辑。
 - 重启回放时注册表 blob 的 `cutoff` 按设计归零，开机到 GUI 打开之间不会保持“网卡不可用即阻断”；GUI 打开后立即重算。

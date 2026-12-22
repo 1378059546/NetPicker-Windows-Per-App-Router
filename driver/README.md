@@ -10,7 +10,7 @@ Kernel-mode Windows Filtering Platform (WFP) callout driver for NetPicker.
   - `ALE_CONNECT_REDIRECT_V4/V6` (TCP source-address rewriting)
   - `ALE_AUTH_CONNECT_V4/V6` (fail-closed blocking and per-app cut-off)
   - outbound guard (prevents bound traffic leaking through other NICs)
-- Accepts up to 32 rules per rule set and aborts tracked flows for blocked apps with `FwpsFlowAbort0`.
+- Accepts up to 512 rules per rule set and aborts tracked flows for blocked apps with `FwpsFlowAbort0`.
 
 ## Files
 

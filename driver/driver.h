@@ -14,7 +14,7 @@
 
 #include "..\shared\netpicker_wfp_shared.h"
 
-#define NETPICKER_MAX_RULES 32
+#define NETPICKER_MAX_RULES 512
 #define NETPICKER_MAX_STALE_TARGETS 16
 /* Per-flow table used for "cut network now": every permitted outbound ALE
  * flow is remembered by a compact hash of its app path so that when a block
@@ -96,10 +96,12 @@ typedef struct _NP_DEVICE_CONTEXT {
     UINT32 HardcodedV4Addr; /* network byte order */
     WCHAR  HardcodedAppPath[NETPICKER_MAX_PATH_CHARS];
 
-    /* PoC-2: simple rule table (guarded by RuleLock). */
+    /* PoC-2: simple rule table (guarded by RuleLock).
+     * The table is allocated separately so the device context stays small
+     * while the rule budget can grow well beyond the original 32 entries. */
     WDFSPINLOCK RuleLock;
     ULONG RuleCount;
-    NP_RULE_ENTRY Rules[NETPICKER_MAX_RULES];
+    NP_RULE_ENTRY* Rules;
     ULONG StaleV4Count;
     ULONG StaleV4Next; /* ring insertion index */
     NP_STALE_V4 StaleV4[NETPICKER_MAX_STALE_TARGETS];

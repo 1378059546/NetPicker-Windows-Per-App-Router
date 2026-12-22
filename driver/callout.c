@@ -432,10 +432,17 @@ static BOOLEAN NpBlockRuleHashes(
  * installed the new table, outside RuleLock (flowDeleteFn takes the lock). */
 VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx)
 {
-    NP_BLOCK_MATCH matches[NETPICKER_MAX_RULES];
+    NP_BLOCK_MATCH* matches;
     ULONG matchCount = 0, i, j;
 
     if (!Ctx) return;
+    /* Keep the block-match scratch buffer off the kernel stack: with a large
+     * rule budget this array would otherwise be tens of kilobytes. */
+    matches = (NP_BLOCK_MATCH*)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(NP_BLOCK_MATCH) * NETPICKER_MAX_RULES,
+        NETPICKER_WFP_POOL_TAG);
+    if (!matches) return;
 
     WdfSpinLockAcquire(Ctx->RuleLock);
     for (i = 0; i < Ctx->RuleCount && matchCount < NETPICKER_MAX_RULES; i++) {
@@ -456,6 +463,11 @@ VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx)
         b->protoMask = (UINT8)(r->protocols ? (r->protocols & 0x3) : 0x3);
         b->famMask = famMask;
         matchCount++;
+    }
+    if (matchCount == 0) {
+        WdfSpinLockRelease(Ctx->RuleLock);
+        ExFreePoolWithTag(matches, NETPICKER_WFP_POOL_TAG);
+        return;
     }
 
     for (;;) {
@@ -499,6 +511,7 @@ VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx)
         if (idCount == 0) break;
         WdfSpinLockAcquire(Ctx->RuleLock);
     }
+    ExFreePoolWithTag(matches, NETPICKER_WFP_POOL_TAG);
 }
 
 static BOOLEAN NpIsRewritableExplicitV4(_In_ UINT32 AddrNbo)

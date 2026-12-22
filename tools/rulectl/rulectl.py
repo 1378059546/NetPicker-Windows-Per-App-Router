@@ -22,7 +22,7 @@ Notes:
   - mode=compat keeps an app's explicit bind unchanged; mode=strict moves explicit
     unicast binds too (loopback/multicast/broadcast skipped).
   - add/remove/list/refresh keep state in %ProgramData%\NetPicker\rules.json and
-    push the whole table (max 32 rules) to the driver. "refresh" re-resolves
+    push the whole table (up to 512 rules) to the driver. "refresh" re-resolves
     interface-alias targets, e.g. after a NIC change.
 """
 
@@ -191,7 +191,7 @@ def _ipv6_to_bytes(ip: str) -> bytes:
 
 # ---- rule state (multi-rule UX) -------------------------------------------------
 
-MAX_RULES = 32
+MAX_RULES = 512
 STATE_DIR = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "NetPicker")
 STATE_PATH = os.path.join(STATE_DIR, "rules.json")
 _state_lock = threading.RLock()

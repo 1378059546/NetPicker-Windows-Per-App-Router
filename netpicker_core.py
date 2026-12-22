@@ -56,7 +56,7 @@ SETTINGS_PATH = os.path.join(rulectl.STATE_DIR, "settings.json")
 BLOCKED_PATH = os.path.join(rulectl.STATE_DIR, "blocked_apps.json")
 TRAFFIC_PATH = os.path.join(rulectl.STATE_DIR, "traffic_stats.json")
 WATCHDOG_INTERVAL = 0.18
-MAX_RULES = int(getattr(rulectl, "MAX_RULES", 64))
+MAX_RULES = int(getattr(rulectl, "MAX_RULES", 512))
 
 
 # ---------------------------------------------------------------------------
