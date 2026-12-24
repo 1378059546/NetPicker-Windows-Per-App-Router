@@ -11,7 +11,7 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 datas = [
     (os.path.join(ROOT, "qml"), "qml"),
-    (os.path.join(ROOT, "assets", "FBI.ico"), "assets"),
+    (os.path.join(ROOT, "assets"), "assets"),
 ]
 
 # Qt Quick runtime QML modules: Controls (incl. built-in FluentWinUI3 style),

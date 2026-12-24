@@ -1,6 +1,6 @@
 # NetPicker — Windows Per-App Split Routing & Network Blocker (WFP)
 
-[Chinese](README.md) | **English** | [Japanese](README.ja.md)
+[简体中文](README.md) | **English** | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md) | [한국어](README.ko.md)
 
 A Windows per-app split-routing and internet-cutoff tool powered by a **WFP (Windows Filtering Platform) kernel driver**: bind different applications to a specific outbound NIC while rules are enforced in the kernel. If the target NIC is unavailable the app is **fail-closed** (blocked) and never falls back to the default route. The GUI is built with PySide6 + Qt Quick (`FluentWinUI3` dark theme). It is an open-source ForceBindIP alternative.
 
@@ -28,7 +28,7 @@ A Windows per-app split-routing and internet-cutoff tool powered by a **WFP (Win
 - **Automatic related-process bundling**: binding or blocking a main app scans its install directory for updaters/helpers (up to 8 related executables). Rows are collapsed by default as an `N related` pill and can be expanded; mode changes/rebinds/removals apply to the whole group, and individual related rows can still be managed separately.
 - **App picker**: the left side lists installed apps (resolved from Start Menu/Desktop shortcuts) merged with running apps, with search and All/Running/Installed filters plus multi-select checkboxes. The right side shows the selected tray. A native Windows file dialog is available for adding any `.exe`/`.lnk`.
 - **Per-NIC split list**: the split list shows only apps bound to the currently selected target NIC. Apps bound to other NICs are hidden with a visible hidden count; switching the target NIC does not rebind existing apps.
-- **Multilingual UI**: switch between Chinese / English / Japanese immediately in Settings → Language; the choice is saved to `settings.json` and persists across restarts.
+- **Multilingual UI**: switch between Simplified Chinese / English / Japanese / German / French / Spanish / Italian / Korean immediately in Settings → Language; the choice is saved to `settings.json` and persists across restarts.
 - **Live monitoring**: per-app upload/download rates (TCP ESTATS under admin), NIC real-time rate and 60-second chart, per-NIC cumulative traffic (resettable, persisted across restarts), and active connection list.
 - **Tray & autostart**: single instance, persistent rules auto-loaded at startup; exiting releases driver rules but keeps saved configuration; optional minimize-to-tray and elevated logon autostart task.
 - **Rule budget**: split and block share at most 512 kernel rules (related helpers also consume rule slots).
@@ -117,7 +117,7 @@ If the driver/services are not installed yet, follow [Install the test build](#i
 - **Start with Windows**: creates the elevated logon scheduled task `NetPickerAutostart`, which starts minimized to tray (`--minimized`). Unchecking removes the task.
 - **Minimize to tray on close**: when checked, closing the window only hides it to the tray and rules stay active. Left-click/double-click the tray icon to show the main window; right-click offers "Show main window" or "Exit and release rules".
 - When unchecked, closing prompts for confirmation and exits. Exiting (or tray "Exit and release rules") clears driver rules and the persisted rule blob, but keeps `rules.json` / `blocked_apps.json`, which are reloaded automatically on next launch.
-- **Language**: choose Chinese / English / Japanese from the "Language" dropdown on the Settings page; the UI updates immediately and the choice is saved automatically for future launches.
+- **Language**: choose Simplified Chinese / English / Japanese / German / French / Spanish / Italian / Korean from the "Language" dropdown on the Settings page; the UI updates immediately and the choice is saved automatically for future launches.
 - The Settings page shows kernel engine status, driver version, rule counts, rewrite/block counters, autostart and tray state.
 
 ### Data & state files
@@ -301,4 +301,4 @@ Project code is licensed under the MIT License; see [`LICENSE`](LICENSE). Third-
 
 ---
 
-[Chinese](README.md) | **English** | [Japanese](README.ja.md) · [Back to top](#netpicker)
+[简体中文](README.md) | **English** | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md) | [한국어](README.ko.md) · [Back to top](#netpicker)

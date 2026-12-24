@@ -1591,6 +1591,26 @@ class NetPickerBackend(QObject):
             "usb": "イーサネット 2", "eth": "イーサネット", "usb_desc": "USB4 Type-C 2.5GbE アダプター",
             "wired": "有線", "wechat": "WeChat", "dingtalk": "DingTalk",
         },
+        "de": {
+            "usb": "Ethernet 2", "eth": "Ethernet", "usb_desc": "USB4 Typ-C 2,5-GbE-Adapter",
+            "wired": "Kabel", "wechat": "WeChat", "dingtalk": "DingTalk",
+        },
+        "fr": {
+            "usb": "Ethernet 2", "eth": "Ethernet", "usb_desc": "Adaptateur USB4 Type-C 2,5 GbE",
+            "wired": "Filaire", "wechat": "WeChat", "dingtalk": "DingTalk",
+        },
+        "es": {
+            "usb": "Ethernet 2", "eth": "Ethernet", "usb_desc": "Adaptador USB4 Type-C 2,5 GbE",
+            "wired": "Cable", "wechat": "WeChat", "dingtalk": "DingTalk",
+        },
+        "it": {
+            "usb": "Ethernet 2", "eth": "Ethernet", "usb_desc": "Adattatore USB4 Type-C 2,5 GbE",
+            "wired": "Cablata", "wechat": "WeChat", "dingtalk": "DingTalk",
+        },
+        "ko": {
+            "usb": "이더넷 2", "eth": "이더넷", "usb_desc": "USB4 Type-C 2.5GbE 어댑터",
+            "wired": "유선", "wechat": "WeChat", "dingtalk": "DingTalk",
+        },
     }
 
     def _localize_demo(self, lang: str) -> None:

@@ -397,3 +397,19 @@
 - 应用断网的“既有流中止”仅覆盖驱动已跟踪的流（建立/授权时记入流表）；已存在但未被跟踪的 UDP 流可能要到下一次首包/授权才被阻断；断网列表与分流规则合计上限 512 条。
 - Qt GUI 的拖拽/对话框交互已在宿主机通过真实鼠标事件与源码全量测试验证（VM 无交互桌面），未在 VM session 0 中自动化；VM 验证覆盖驱动零目标规则阻断、既有流中止、解除恢复与持久化合并逻辑。
 - 重启回放时注册表 blob 的 `cutoff` 按设计归零，开机到 GUI 打开之间不会保持“网卡不可用即阻断”；GUI 打开后立即重算。
+
+### 官方 Logo 统一与 8 语言界面（2026-12-24，Qt GUI）
+
+- 品牌：`assets/FBI.ico` 与官网同源深色圆角图标；`assets/logo.png` 与官网 `site/assets/img/logo.png` 相同（256×256 透明官方 Logo）；`qml/Main.qml` 侧栏品牌区由占位渐变 “N” 方块改为官方 Logo；`packaging/NetPicker.spec` 打包整个 `assets/`，冻结 exe 从 `_MEIPASS/assets/logo.png` 读取。
+- 语言：`netpicker_i18n.py` 在原有 zh-CN / en / ja 基础上新增 de / fr / es / it / ko 翻译表（每表 226 键，占位符、换行与前导空格与英文一致），`LANGUAGES`、`normalize_language()`、`translate()`、`missing_translations()`、`validate_tables()` 均覆盖 8 种语言；`netpicker_qt.py` 扩展 `_DEMO_LABELS`；设置页语言下拉框列出全部 8 项并持久化到 `settings.json`。
+- 布局：侧栏副标题、设置页引擎状态与指标标签、`NpButton` 文案支持换行/省略，德/法/西长文本不再重叠溢出。
+- 文档：新增 `README.de.md`、`README.fr.md`、`README.es.md`、`README.it.md`、`README.ko.md`（与 `README.en.md` 同为 304 行，截图复用 `docs/images/en/`），8 份 README 顶部/底部切换器均覆盖 8 种语言；重新生成 `docs/images/{,en/,ja/}screenshot-*.png` 与官网 `site/assets/img/screens/{en,ja,zh}/*.webp`（新 Logo 与 512 规则上限）；`使用说明.txt`、`朋友安装指南.txt` 同步 8 种界面语言说明。
+
+| 场景 | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 翻译表完整性 | `build\check_i18n.py`（源码扫描 + 8 表校验） | PASS | 218 个使用键在 8 张表缺失均为 0；`validate_tables()` 与 `missing_translations()` 均为空 |
+| 8 语言源界面 | `build\i18n_all_test.py`（真实 QML，逐语言切换并检查标题/页面/选择器/持久化） | PASS | 8 种语言标题与文本全部通过，无未翻译回退，QML warnings 为空；`setLanguage("ko")` 写入 `{"language": "ko"}`；截图 `build\l10n_shots\<code>_{home,settings,block}.png` |
+| 8 语言冻结 exe | `build\frozen_i18n_all_test.py`（真实鼠标展开设置页下拉框，依次切换 de/fr/es/it/ko/en/ja/zh） | PASS | 8 种语言窗口标题与设置页即时切换，截图 `build\l10n_shots\frozen_l10n_<code>_settings.png`；QML 日志增量 0，崩溃日志无 fatal |
+| 冻结 exe 回归 | `build\frozen_ui_test.py`（选择窗口 + 原生文件对话框选入 Chrome→取消） | PASS | 默认中文流程通过，QML 日志增量 0、无 fatal |
+| README 校验 | `build\check_readmes.py` | PASS | 8 份 README 均 304 行、29 个标题；切换器、内部锚点、截图路径、代码块全部通过 |
+| 新冻结包 | `pyinstaller packaging\NetPicker.spec` 生成 `build\gui-dist\NetPicker.exe`，重建 `dist\NetPicker-friend-test.zip` | PASS | exe 174,979,918 字节，SHA-256 `A8FA85767AE0D6A363F6B079DCD95DD1DBF05D291DBB2F7F06A0B2E9B24EEBCF`；zip 181,726,909 字节，SHA-256 `4D15E8FEEF41DD3C26A65887AE14A0500F55DE455714C61574D803519F59DF82`（16 项，`testzip None`），`dist\SHA256SUMS.txt` 同步 |

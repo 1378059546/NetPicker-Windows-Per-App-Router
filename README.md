@@ -1,6 +1,6 @@
 # NetPicker — Windows 按应用分流与断网工具（WFP 内核驱动）
 
-**简体中文** | [English](README.en.md) | [日本語](README.ja.md)
+**简体中文** | [English](README.en.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md) | [한국어](README.ko.md)
 
 Windows 平台基于 **WFP（Windows Filtering Platform）内核驱动** 的按应用分流与断网工具：为不同应用指定出口网卡，规则在内核层生效；目标网卡不可用时 fail-closed 直接阻断，绝不回落到默认网卡。界面使用 PySide6 + Qt Quick（FluentWinUI3 深色主题）。可作为 ForceBindIP 的开源替代方案。
 
@@ -28,7 +28,7 @@ Windows 平台基于 **WFP（Windows Filtering Platform）内核驱动** 的按�
 - **关联进程自动打包**：绑定或断网主程序时自动扫描安装目录中的更新器、辅助程序等关联 exe（最多 8 个）；列表默认折叠为“N 关联”，支持整组切换模式/改绑/恢复，也可单独操作某个关联行。
 - **应用选择窗口**：左侧列出本机已安装应用（解析开始菜单/桌面快捷方式）与运行中应用，支持搜索、全部/运行中/已安装筛选和多选；右侧显示已选列表；支持 Windows 系统原生文件选择窗口手动添加任意 `.exe`/`.lnk`。
 - **按目标网卡过滤列表**：分流列表只显示绑定到当前所选目标网卡的应用；其他网卡的应用隐藏并提示数量，切换网卡不会改动已有绑定。
-- **多语言界面**：在「设置 → 界面语言」中即时切换 简体中文 / English / 日本語；立即生效并保存到 `settings.json`，重启后保持。
+- **多语言界面**：在「设置 → 界面语言」中即时切换 简体中文 / English / 日本語 / Deutsch / Français / Español / Italiano / 한국어；立即生效并保存到 `settings.json`，重启后保持。
 - **实时监控**：逐应用上下行速率（管理员权限下的 TCP ESTATS）、网卡实时速率/近 60 秒曲线、按网卡累计流量（可重置，跨重启保存）、活跃连接列表。
 - **托盘与自启**：单实例、规则持久化并自动加载；退出释放驱动规则但保留配置；支持关闭到托盘驻留与高权限开机自启任务。
 - **规则预算**：分流与断网共享最多 512 条内核规则，关联进程同样占用名额。
@@ -117,7 +117,7 @@ sc.exe query NetPickerWfpAgent
 - **开机自启**：创建高权限登录计划任务 `NetPickerAutostart`，登录后以 `--minimized` 启动到托盘；取消勾选即删除任务。
 - **关闭窗口时最小化到托盘**：勾选后点击关闭仅隐藏到托盘，规则继续生效；左键/双击托盘图标显示主界面，右键可选择“显示主界面”或“退出并释放规则”。
 - 未勾选时关闭会弹出确认并退出；退出（或托盘“退出并释放规则”）会清空驱动规则与持久化规则 blob，但保留 `rules.json` / `blocked_apps.json`，下次打开会自动加载并恢复。
-- **界面语言**：在「设置」页“界面语言”下拉框选择 简体中文 / English / 日本語，界面立即切换并自动保存，重启后保持当前语言。
+- **界面语言**：在「设置」页“界面语言”下拉框选择 简体中文 / English / 日本語 / Deutsch / Français / Español / Italiano / 한국어，界面立即切换并自动保存，重启后保持当前语言。
 - “设置”页可查看内核引擎状态、驱动版本、规则数量、改写/阻断计数以及开机自启与托盘状态。
 
 ### 数据与状态文件
@@ -301,4 +301,4 @@ A：UWP / AppContainer 包身份匹配尚未实现，且不在自动添加列表
 
 ---
 
-**简体中文** | [English](README.en.md) | [日本語](README.ja.md) · [回到顶部](#netpicker)
+**简体中文** | [English](README.en.md) | [日本語](README.ja.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md) | [한국어](README.ko.md) · [回到顶部](#netpicker)

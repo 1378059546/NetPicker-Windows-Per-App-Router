@@ -46,6 +46,7 @@ Button {
             anchors.centerIn: parent
             spacing: 6
             Text {
+                id: glyphText
                 visible: root.glyph.length > 0
                 text: root.glyph
                 font.family: Theme.iconFont
@@ -54,11 +55,16 @@ Button {
                 opacity: root.enabled ? 1 : 0.5
             }
             Text {
+                id: labelText
                 visible: root.text.length > 0
                 text: root.text
                 color: root.fg
                 font: root.font
                 opacity: root.enabled ? 1 : 0.5
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, Math.max(0,
+                    root.width - 28
+                    - (root.glyph.length > 0 ? glyphText.implicitWidth + contentRow.spacing : 0)))
             }
         }
     }

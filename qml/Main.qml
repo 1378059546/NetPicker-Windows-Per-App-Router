@@ -169,37 +169,38 @@ ApplicationWindow {
                     Layout.bottomMargin: 16
                     spacing: 10
 
-                    Rectangle {
+                    Item {
                         width: 38
                         height: 38
-                        radius: 11
-                        gradient: Gradient {
-                            GradientStop { position: 0.0; color: "#5fb0ff" }
-                            GradientStop { position: 1.0; color: "#2c6ae0" }
-                        }
-                        Text {
-                            anchors.centerIn: parent
-                            text: "N"
-                            color: "#ffffff"
-                            font.family: Theme.font
-                            font.pixelSize: 20
-                            font.weight: Font.Black
+                        Image {
+                            anchors.fill: parent
+                            source: "../assets/logo.png"
+                            sourceSize.width: 76
+                            sourceSize.height: 76
+                            fillMode: Image.PreserveAspectFit
+                            smooth: true
+                            mipmap: true
                         }
                     }
                     ColumnLayout {
+                        Layout.fillWidth: true
                         spacing: 0
                         Text {
+                            Layout.fillWidth: true
                             text: "NetPicker"
                             color: Theme.text
                             font.family: Theme.font
                             font.pixelSize: 17
                             font.weight: Font.Bold
+                            elide: Text.ElideRight
                         }
                         Text {
+                            Layout.fillWidth: true
                             text: tr("WFP 应用分流与断网")
                             color: Theme.muted
                             font.family: Theme.font
                             font.pixelSize: 10
+                            elide: Text.ElideRight
                         }
                     }
                 }

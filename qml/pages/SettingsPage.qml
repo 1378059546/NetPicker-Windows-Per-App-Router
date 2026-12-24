@@ -26,28 +26,39 @@ Item {
         property string label: ""
         property color valueColor: Theme.text
         Layout.fillWidth: true
-        implicitHeight: 58
+        implicitHeight: 68
         radius: 10
         color: Theme.row
         border.width: 1
         border.color: Theme.border
         ColumnLayout {
-            anchors.centerIn: parent
-            spacing: 0
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: 4
+            anchors.rightMargin: 4
+            spacing: 1
             Text {
-                Layout.alignment: Qt.AlignHCenter
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
                 text: m.value
                 color: m.valueColor
                 font.family: Theme.font
                 font.pixelSize: 17
                 font.weight: Font.DemiBold
+                elide: Text.ElideRight
             }
             Text {
-                Layout.alignment: Qt.AlignHCenter
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
                 text: m.label
                 color: Theme.muted
                 font.family: Theme.font
-                font.pixelSize: 11
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                lineHeight: 0.95
             }
         }
     }
@@ -219,6 +230,7 @@ Item {
                         font.family: Theme.font
                         font.pixelSize: 13
                         font.weight: Font.DemiBold
+                        elide: Text.ElideRight
                     }
                     NpButton {
                         variant: "ghost"
