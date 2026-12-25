@@ -3,6 +3,12 @@
 static UNICODE_STRING g_DeviceName = RTL_CONSTANT_STRING(NETPICKER_WFP_DEVICE_NAME);
 static UNICODE_STRING g_DosName = RTL_CONSTANT_STRING(NETPICKER_WFP_DOS_NAME);
 
+/* The control device and its context must be released explicitly at driver
+ * unload, at PASSIVE_LEVEL, so WFP callouts are unregistered before the next
+ * load of the driver. */
+static WDFDEVICE g_ControlDevice = NULL;
+static PNP_DEVICE_CONTEXT g_ControlCtx = NULL;
+
 static NTSTATUS NpAllocateRuleTable(_Inout_ PNP_DEVICE_CONTEXT Ctx)
 {
     if (Ctx->Rules) {
@@ -72,6 +78,7 @@ static NTSTATUS NpCreateControlDevice(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE* De
             return status;
         }
     }
+    NpRefreshDriveMap(ctx);
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
     qcfg.EvtIoDeviceControl = NpEvtIoDeviceControl;
@@ -125,6 +132,8 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         status = STATUS_SUCCESS;
     }
 
+    g_ControlDevice = controlDevice;
+    g_ControlCtx = ctx;
     KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: DriverEntry complete\n"));
     return status;
 }
@@ -228,6 +237,7 @@ NTSTATUS NpEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
             return status;
         }
     }
+    NpRefreshDriveMap(ctx);
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
     qcfg.EvtIoDeviceControl = NpEvtIoDeviceControl;
@@ -255,8 +265,21 @@ NTSTATUS NpEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceIni
 
 VOID NpEvtDriverUnload(_In_ WDFDRIVER Driver)
 {
+    PNP_DEVICE_CONTEXT ctx;
+
     UNREFERENCED_PARAMETER(Driver);
     KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: DriverUnload\n"));
+
+    /* EvtDriverUnload runs at PASSIVE_LEVEL before WDF tears down the control
+     * device. Unregister all callouts (and all flow contexts) here so the next
+     * load cannot fail with STATUS_FWP_ALREADY_EXISTS. WDF will delete the
+     * control device and invoke NpEvtDeviceCleanup afterwards. */
+    ctx = g_ControlCtx;
+    g_ControlCtx = NULL;
+    g_ControlDevice = NULL;
+    if (ctx) {
+        NpWfpUnregister(ctx);
+    }
 }
 
 VOID NpEvtDeviceCleanup(_In_ WDFOBJECT Object)
@@ -264,6 +287,10 @@ VOID NpEvtDeviceCleanup(_In_ WDFOBJECT Object)
     WDFDEVICE device = (WDFDEVICE)Object;
     PNP_DEVICE_CONTEXT ctx = NpGetDeviceContext(device);
     KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: device cleanup\n"));
+    if (g_ControlDevice == device) {
+        g_ControlDevice = NULL;
+        g_ControlCtx = NULL;
+    }
     NpWfpUnregister(ctx);
     if (ctx->Rules) {
         ExFreePoolWithTag(ctx->Rules, NETPICKER_WFP_POOL_TAG);
@@ -335,6 +362,7 @@ VOID NpEvtIoDeviceControl(
             break;
         }
         rules = (PNETPICKER_RULE_V1)((PUCHAR)in + sizeof(*in));
+        NpRefreshDriveMap(ctx);
 
         WdfSpinLockAcquire(ctx->RuleLock);
         /* Remember old target addresses for rules that keep existing while
@@ -390,6 +418,7 @@ VOID NpEvtIoDeviceControl(
             RtlCopyMemory(ctx->Rules[ctx->RuleCount].v6Addr, rules[i].v6Addr, 16);
             RtlCopyMemory(ctx->Rules[ctx->RuleCount].appPath, rules[i].appPath, sizeof(ctx->Rules[ctx->RuleCount].appPath));
             ctx->Rules[ctx->RuleCount].cutoff = rules[i].cutoff;
+            NpPrepareRuleEntry(ctx, &ctx->Rules[ctx->RuleCount]);
             ctx->RuleCount++;
         }
         /* Current rule targets supersede stale entries for the same address
@@ -479,6 +508,33 @@ VOID NpEvtIoDeviceControl(
         InterlockedExchange(&ctx->RulesLoaded, 0);
         status = STATUS_SUCCESS;
         break;
+    case IOCTL_NETPICKER_ABORT_APP: {
+        PNETPICKER_ABORT_APP_V1 in = NULL;
+        UNICODE_STRING appPath;
+        size_t nameLen = 0;
+
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID*)&in, NULL);
+        if (!NT_SUCCESS(status)) break;
+        if (in->structSize < sizeof(*in)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        while (nameLen < NETPICKER_MAX_PATH_CHARS && in->appPath[nameLen] != 0) {
+            nameLen++;
+        }
+        if (nameLen == 0 || nameLen >= NETPICKER_MAX_PATH_CHARS) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        appPath.Buffer = in->appPath;
+        appPath.Length = (USHORT)(nameLen * sizeof(WCHAR));
+        appPath.MaximumLength = (USHORT)((nameLen + 1) * sizeof(WCHAR));
+        NpRefreshDriveMap(ctx);
+        NpAbortAppFlows(ctx, &appPath);
+        status = STATUS_SUCCESS;
+        bytes = 0;
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;

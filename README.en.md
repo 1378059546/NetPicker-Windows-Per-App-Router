@@ -22,10 +22,10 @@ A Windows per-app split-routing and internet-cutoff tool powered by a **WFP (Win
 
 ## Features
 
-- **Kernel-level per-app split routing**: WFP `ALE_BIND_REDIRECT` + `ALE_CONNECT_REDIRECT` + `ALE_AUTH_CONNECT` blocking + outbound guard. No proxy, loopback relay or resident monitor is needed. Both UDP bind rewriting and TCP connect rewriting happen in kernel.
+- **Kernel-level per-app split routing**: WFP `ALE_BIND_REDIRECT` + `ALE_CONNECT_REDIRECT` + `ALE_AUTH_CONNECT` blocking + outbound guard. No proxy, loopback relay or resident monitor is needed. Both UDP bind rewriting and TCP connect rewriting happen in kernel. Path rules match the complete canonical executable path, so a same-named exe in another folder is not affected.
 - **Kernel-level app cutoff**: zero-target strict rules combined with `FwpsFlowAbort0` block new connections and immediately tear down established TCP/UDP flows.
 - **Fail-closed by design**: when the target NIC is down/disabled, an address family is missing, or a new flow's local address does not match the target, only the bound app is blocked. Traffic never leaks to the default route; unbound apps are unaffected.
-- **Automatic related-process bundling**: binding or blocking a main app scans its install directory for updaters/helpers (up to 8 related executables). Rows are collapsed by default as an `N related` pill and can be expanded; mode changes/rebinds/removals apply to the whole group, and individual related rows can still be managed separately.
+- **Automatic related-process bundling**: binding or blocking a main app recursively scans the entire product install root for updaters, helpers, services and child processes (no 8-item cap; bounded only by the remaining 512-rule budget; OS-owned binaries under %SystemRoot% are never auto-added); newly appearing related processes are back-filled automatically at runtime. Rows are collapsed by default as an `N related` pill and can be expanded; mode changes/rebinds/removals apply to the whole group, and individual related rows can still be managed separately.
 - **App picker**: the left side lists installed apps (resolved from Start Menu/Desktop shortcuts) merged with running apps, with search and All/Running/Installed filters plus multi-select checkboxes. The right side shows the selected tray. A native Windows file dialog is available for adding any `.exe`/`.lnk`.
 - **Per-NIC split list**: the split list shows only apps bound to the currently selected target NIC. Apps bound to other NICs are hidden with a visible hidden count; switching the target NIC does not rebind existing apps.
 - **Multilingual UI**: switch between Simplified Chinese / English / Japanese / German / French / Spanish / Italian / Korean immediately in Settings → Language; the choice is saved to `settings.json` and persists across restarts.
@@ -82,7 +82,7 @@ sc.exe query NetPickerWfpPoc0
 sc.exe query NetPickerWfpAgent
 ```
 
-If the driver/services are not installed yet, follow [Install the test build](#install-the-test-build) or see [`docs/wfp-poc0-build.md`](docs/wfp-poc0-build.md).
+To reload the driver, stop `NetPickerWfpAgent` first, then `NetPickerWfpPoc0` (otherwise `sc stop` returns error 1051), and start them again; the driver removes tracked flow contexts and unregisters callouts on unload, and `rulectl.py status` should report `bfeReady: 1` afterwards. If the driver/services are not installed yet, follow [Install the test build](#install-the-test-build) or see [`docs/wfp-poc0-build.md`](docs/wfp-poc0-build.md).
 
 ## Usage guide
 
@@ -99,15 +99,15 @@ If the driver/services are not installed yet, follow [Install the test build](#i
    - **Strict (default)**: rewrites both wildcard and explicit unicast binds (recommended for TIM, QQ, games and other UDP apps that explicitly bind a local NIC);
    - **Compat**: rewrites wildcard binds only; explicit binds to a non-target address are blocked by fail-closed and never fall back to the default NIC.
    - Neither mode falls back to the default NIC on failure.
-5. **Automatic related-process bundling**: binding a main app scans its install directory (walking up one or two levels when needed) and adds updaters, helpers, package-manager components, etc. in the same directory/subdirectories (up to 8) as related rules targeting the same NIC. The list shows main rows by default, each with an `N related` pill to expand/collapse the group (child rows carry a "Related" badge). Rebinding or changing mode updates the whole group; removing a main app removes the group, while removing one child removes only that child. Helpers that are separately blocked stay blocked. Related rules are added within the remaining 512-rule budget; when space is tight the main app has priority and a notice is shown.
-6. **Live data and connections**: each rule row shows target address, protocol, status and live upload/download rates; the "Live connections" card below lists active sockets for bound apps. Per-app rates rely on TCP ESTATS under administrator privileges (IPv4 TCP connections); UDP-only, IPv6-only or idle connections may show `0 B/s`. NIC-level live rates come from system counters.
-7. **When rules take effect**: newly added split rules default to Strict and are applied immediately. On launch the app loads `rules.json` and pushes rules again. After adding/rebinding/toggling a rule, existing connections/old sockets must be fully closed by restarting the app to reconnect under the new rule; until then they never leak to the default route (the kernel guard blocks old source addresses in Strict mode).
+5. **Automatic related-process bundling**: binding a main app recursively scans the entire product install root and adds updaters, helpers, package-manager components, etc. as related rules targeting the same NIC (no 8-item cap; bounded only by the remaining 512-rule budget; OS-owned binaries under `%SystemRoot%` are excluded). A runtime sweep keeps discovering newly started helpers, descendants and Windows services and back-fills missing rules. The list shows main rows by default, each with an `N related` pill to expand/collapse the group (child rows carry a "Related" badge). Rebinding or changing mode updates the whole group; removing a main app removes the group, while removing one child removes only that child. Helpers that are separately blocked stay blocked. When space is tight the main app has priority and a notice is shown.
+6. **Live data and connections**: each rule row shows target address, protocol, status and live upload/download rates; the "Live connections" card below lists active sockets for bound apps and reports uncovered processes/services with non-loopback traffic (role: app/service/helper/descendant; reason: system-owned / rule budget). Sockets of bound apps whose local IP is not the rule target are flagged as stale and can be aborted with "Abort stale connections" so they reconnect under the current rule. Per-app rates rely on TCP ESTATS under administrator privileges (IPv4 TCP connections); UDP-only, IPv6-only or idle connections may show `0 B/s`. NIC-level live rates come from system counters.
+7. **When rules take effect**: newly added split rules default to Strict and are applied immediately. On launch the app loads `rules.json` and pushes rules again. After adding/rebinding/toggling a rule, existing connections/old sockets can be aborted with "Abort stale connections" in the Live connections card (driver `FwpsFlowAbort0` plus IPv4 TCP `SetTcpEntry` fallback) or fully closed by restarting the app to reconnect under the new rule; until then they never leak to the default route (the kernel guard blocks old source addresses in Strict mode).
 
 ### App cutoff
 
 - The left "Local apps" list shows running desktop apps (searchable). Drag an app to the right "Blocked apps" card to cut off all of its networking immediately. You can also click **Select app** in the top bar or **Manual select** on the left to open the native Windows file dialog and add `.exe`/`.lnk`, or drop external files onto the right card.
 - The kernel uses zero-target strict rules + `FwpsFlowAbort0`: established TCP/UDP connections are aborted and new connections are blocked at `ALE_AUTH_CONNECT`.
-- Blocking also auto-bundles related processes from the install directory (up to 8). Related rows are collapsed by default as an `N related` pill. Dragging the main app back or clicking "Restore" restores the whole group; restoring one child restores only it. "Restore all" clears the blocked list.
+- Blocking also recursively scans the entire product install root (no 8-item cap; bounded by the remaining 512-rule budget; OS-owned binaries under `%SystemRoot%` are excluded). Related rows are collapsed by default as an `N related` pill. Dragging the main app back or clicking "Restore" restores the whole group; restoring one child restores only it. "Restore all" clears the blocked list.
 - The blocked list is stored in `C:\ProgramData\NetPicker\blocked_apps.json` and merged with split rules before pushing to the driver (one zero-target strict rule per blocked app; at most 512 rules shared with split; when space is tight the main app is kept and omitted helpers are noted).
 - **Block wins over split**: if an app matches both split and block rules, the block rule applies. After unblocking, its split rule resumes automatically if still present.
 - **Note**: bundled helpers may include components shared by other software (e.g. `WindowsPackageManagerServer.exe`, `winget.exe`). Blocking them affects other local callers of the same executable; expand the main row's `N related` pill and restore that child individually if not needed.
@@ -269,11 +269,11 @@ A: Shared components (e.g. `WindowsPackageManagerServer.exe`, `winget.exe`, gene
 
 **Q: Will bound apps fall back to the default NIC when the NIC disconnects or the IP changes?**
 
-A: No. Rules are fail-closed: when the target NIC is unavailable, an address-family target is missing, or a new flow's local address does not match, only that app is blocked; it never falls back to the default route, and unbound apps are unaffected. When the NIC recovers or its IP changes, the watchdog (~0.18 s) follows the new primary IP and resumes; old connections need an app restart.
+A: No. Rules are fail-closed: when the target NIC is unavailable, an address-family target is missing, or a new flow's local address does not match, only that app is blocked; it never falls back to the default route, and unbound apps are unaffected. When the NIC recovers or its IP changes, the watchdog (~0.18 s) follows the new primary IP and resumes; old connections can be aborted via "Abort stale connections" or by restarting the app.
 
 **Q: Why does an app still use the old route after changing rules, mode or NIC?**
 
-A: Windows chooses the egress interface when a connection is established; existing sockets are not rebound automatically. Fully exit and restart the app. Until then the kernel guard blocks old source addresses so they never fall back to the default NIC.
+A: Windows chooses the egress interface when a connection is established; existing sockets are not rebound automatically. Click "Abort stale connections" in the Live connections card to tear down the bound app's old connections (driver-tracked flows plus IPv4 TCP fallback), or fully exit and restart the app. Until then the kernel guard blocks old source addresses so they never fall back to the default NIC.
 
 **Q: Are UWP apps or all games supported?**
 
@@ -282,12 +282,12 @@ A: UWP / AppContainer package-family matching is not implemented and such apps a
 ## Security & known limitations
 
 - The test-signed driver and installer are intended only for trusted personal/internal test machines. Do not install on machines holding sensitive data, managed by corporate security policies, or using BitLocker where reboots are inconvenient. Do not install on shared/multi-user machines (PoC IOCTL security descriptors are permissive).
-- UWP / AppContainer package-family matching is not implemented; network traffic generated by out-of-install-dir system services or COM brokers cannot be auto-discovered.
-- Auto-bundled related processes may include generic components shared with other software; remove or restore them individually if needed.
-- Explicitly bound UDP flows created before a new rule is applied (some games/IM apps) require an app restart to be rewritten.
+- UWP / AppContainer package-family matching is not implemented; system services or COM brokers outside the install directory are discovered/reported at runtime by executable/service/process tree, but OS-owned `%SystemRoot%` binaries are never auto-added and are only listed as uncovered when they own non-loopback traffic.
+- Auto-bundled related processes from the product tree may include generic components shared with other software; remove or restore them individually if needed. OS-owned `%SystemRoot%` binaries are never auto-added.
+- Explicitly bound UDP flows created before a new rule is applied (some games/IM apps) may not be in the driver's tracked flow table; use "Abort stale connections" (tracked flows aborted by the driver, IPv4 TCP via `SetTcpEntry` fallback) or restart the app so they reconnect under the new rule; the fail-closed guard prevents fallback meanwhile.
 - Per-app live rates support IPv4 TCP ESTATS only; UDP-only or IPv6-only connections may show `0 B/s` even though their traffic is split.
 - Total rule limit is 512 (shared by split + block; related helpers consume slots).
-- Verified only on a Windows 10 22H2 VM and a Windows 11 host; other Windows versions and ARM64 are untested. Public release still requires proper driver signing, tighter IOCTL ACLs and a packaged installer.
+- Verified only on a Windows 10 22H2 VM (including driver stop/reload) and a Windows 11 host; other Windows versions and ARM64 are untested. Public release still requires proper driver signing, tighter IOCTL ACLs and a packaged installer.
 
 ## Related documents
 

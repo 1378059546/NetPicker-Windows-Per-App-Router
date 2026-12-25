@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "../Theme.js" as Theme
 import "../Grouping.js" as Grouping
+import "../Coverage.js" as Coverage
 import "../components"
 
 Item {
@@ -13,6 +14,14 @@ Item {
     // Groups whose related helper rows are expanded (collapsed by default).
     property var expanded: ({})
     readonly property var blockedView: Grouping.collapse(backend.blockedApps || [], page.expanded)
+    readonly property var uncoveredBlocked: {
+        var src = st.uncoveredProcesses || []
+        var out = []
+        for (var i = 0; i < src.length; i++) {
+            if (src[i] && src[i].blocked) out.push(src[i])
+        }
+        return out
+    }
     property string query: ""
 
     function tr(s) {
@@ -81,6 +90,52 @@ Item {
                     font.pixelSize: 12
                     wrapMode: Text.WordWrap
                     lineHeight: 1.15
+                }
+            }
+        }
+
+        // ---- runtime coverage warning ----
+        Rectangle {
+            objectName: "npBlockCoverageBanner"
+            visible: page.uncoveredBlocked.length > 0
+            Layout.fillWidth: true
+            implicitHeight: 54
+            radius: 10
+            color: Theme.rgba(Theme.amber, 0.08)
+            border.width: 1
+            border.color: Theme.rgba(Theme.amber, 0.32)
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 10
+                Text {
+                    text: "\uE946"
+                    font.family: Theme.iconFont
+                    font.pixelSize: 16
+                    color: Theme.amber
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Text {
+                        Layout.fillWidth: true
+                        text: trf("有 {1} 个关联进程/服务尚未纳入规则", page.uncoveredBlocked.length)
+                        color: Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: Coverage.summary(page.uncoveredBlocked, page.tr, page.trf, 2)
+                        color: Theme.dim
+                        font.family: Theme.font
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
                 }
             }
         }

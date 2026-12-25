@@ -583,7 +583,7 @@ def is_blocked_path(path: str, blocked_entries: list[dict] | None = None) -> boo
 # reporters) is done by sibling executables.  Blocking only the shell leaves
 # the helpers online, so the UI adds them to the same block group.
 
-RELATED_MAX = 8
+RELATED_MAX_DEPTH_DIRS = 4096
 
 _RELATED_LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,10})+$")
 _RELATED_SKIP_DIRS = {
@@ -591,19 +591,11 @@ _RELATED_SKIP_DIRS = {
     "locales", "locale", "temp", "tmp", "crashpad", "microsoft.ui.xaml",
     "runtimes",
 }
-# Generic helper names that belong to many unrelated products.  Block rules
-# match NT device paths by file name, so auto-adding one of these could cut an
-# unrelated program on the same machine; users can still add them manually.
-_RELATED_GENERIC = {
-    "createdump.exe", "gsudo.exe", "restartagent.exe", "crashpad_handler.exe",
-    "setup.exe", "update.exe", "updater.exe", "upgrade.exe", "installer.exe",
-    "install.exe", "helper.exe", "service.exe", "agent.exe", "launcher.exe",
-    "uninstall.exe", "unins000.exe", "node.exe", "python.exe", "pythonw.exe",
-    "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "rundll32.exe",
-    "regsvr32.exe", "msiexec.exe", "dotnet.exe", "msedgewebview2.exe",
-    "dxsetup.exe", "unwise.exe", "aria2c.exe", "psexec.exe", "psexec64.exe",
-    "openconsole.exe", "conpty_bridge.exe",
-}
+# Installers/uninstallers/redistributables are never long-lived network workers.
+# Shared helper names (msedgewebview2.exe, aria2c.exe, pwsh.exe, python.exe,
+# conhost.exe, ...) are deliberately NOT excluded any more: rules match the
+# complete normalized application path in the kernel, so the same file name in
+# another product directory can no longer collide.
 _RELATED_SKIP_PREFIXES = (
     "unins", "uninstall", "unwise", "vcredist", "vc_redist", "dotnetfx",
     "dxsetup", "dxwebsetup", "oalinst", "netpicker",
@@ -638,6 +630,20 @@ def _related_dir_is_shared(exe_dir: str) -> bool:
     return nd == sysroot or nd.startswith(sysroot + os.sep)
 
 
+def _is_windows_system_path(path: str) -> bool:
+    """True for files under %SystemRoot% (OS-owned shared binaries)."""
+    if not path:
+        return False
+    sysroot = _norm_real(os.environ.get("SystemRoot", r"C:\Windows"))
+    key = _norm_key(path)
+    return key == sysroot or key.startswith(sysroot + os.sep)
+
+
+def _app_path_fits(path: str) -> bool:
+    """Rules are stored in a fixed 520-char WCHAR buffer (519 + NUL)."""
+    return 0 < len(str(path or "")) < getattr(rulectl, "NETPICKER_MAX_PATH_CHARS", 520)
+
+
 def _related_install_root(app_path: str) -> str | None:
     """Best-effort product root for an exe (the app dir, or one/two levels up
     when the parent folder is clearly named after the same product)."""
@@ -669,20 +675,24 @@ def _related_install_root(app_path: str) -> str | None:
 
 
 def find_related_executables(app_path: str, limit: int | None = None) -> list[str]:
-    """Find helper executables shipped with the same product as app_path.
+    """Find executables shipped with the same product as app_path.
 
-    Heuristics: start at the app's directory, climb to the product root when
-    the parent is clearly the same product, scan that root up to two levels
-    deep, skip uninstallers/installers/generic tools/locale folders and
-    de-duplicate by file name (block rules match by file name in the kernel).
+    Scans the app directory, its product install root (including root-level
+    service exes) and the whole product tree, skipping only uninstallers,
+    installers, redistributables, locales/caches and dependency/runtime dirs.
+    There is no helper-count cap by default: callers bound the result by the
+    remaining shared driver rule budget.  Deduplication is by full path, not by
+    file name, because kernel rules match the complete normalized path.
     """
-    if limit is None:
-        limit = RELATED_MAX
-    try:
-        limit = int(limit)
-    except (TypeError, ValueError):
-        limit = RELATED_MAX
-    if limit <= 0 or not app_path:
+    limit_n: int | None = None
+    if limit is not None:
+        try:
+            limit_n = int(limit)
+        except (TypeError, ValueError):
+            limit_n = None
+        if limit_n is not None and limit_n <= 0:
+            return []
+    if not app_path:
         return []
     app = os.path.abspath(str(app_path))
     exe_dir = os.path.dirname(app)
@@ -692,8 +702,8 @@ def find_related_executables(app_path: str, limit: int | None = None) -> list[st
     if not root:
         return []
 
-    app_low = os.path.basename(app).lower()
-    same_norm = os.path.normcase(exe_dir)
+    app_key = _norm_key(app)
+    same_norm = _norm_real(exe_dir)
     cands: list[tuple[int, int, str, str]] = []
 
     def add_dir(folder: str, depth: int) -> None:
@@ -701,6 +711,7 @@ def find_related_executables(app_path: str, limit: int | None = None) -> list[st
             entries = list(os.scandir(folder))
         except OSError:
             return
+        same_dir = _norm_real(folder) == same_norm
         for ent in entries:
             try:
                 if not ent.is_file(follow_symlinks=False):
@@ -710,47 +721,65 @@ def find_related_executables(app_path: str, limit: int | None = None) -> list[st
             low = ent.name.lower()
             if not low.endswith(".exe"):
                 continue
-            if (low == app_low or low in _RELATED_GENERIC
+            if (ent.path == app or _norm_key(ent.path) == app_key
+                    or not _app_path_fits(ent.path)
                     or low.startswith(_RELATED_SKIP_PREFIXES)
                     or low.endswith("setup.exe") or low.endswith("_installer.exe")
                     or low.endswith("-installer.exe") or "redist" in low):
                 continue
-            cands.append((0 if os.path.normcase(folder) == same_norm else 1, depth, low, ent.path))
+            cands.append((0 if same_dir else 1, depth, low, ent.path))
 
     add_dir(exe_dir, 0)
-    if os.path.normcase(root) != same_norm:
+    if _norm_real(root) != same_norm:
         add_dir(root, 0)
+
+    # Breadth-first walk over the entire product root (no arbitrary depth or
+    # helper cap).  Skip dependency/cache/locale folders; never follow reparse
+    # points so cyclic links cannot loop.
     queue: list[tuple[str, int]] = []
     try:
-        queue = [(e.path, 1) for e in os.scandir(root) if e.is_dir(follow_symlinks=False)]
+        queue = [(e.path, 1) for e in sorted(os.scandir(root), key=lambda x: x.name.lower())
+                 if e.is_dir(follow_symlinks=False)]
     except OSError:
         queue = []
+    visited_dirs: set[str] = set()
+    root_real = _norm_real(root)
     seen_dirs = 0
-    while queue and seen_dirs < 120:
+    while queue and seen_dirs < RELATED_MAX_DEPTH_DIRS:
         folder, depth = queue.pop(0)
+        folder_real = _norm_real(folder)
+        if folder_real in visited_dirs or folder_real == root_real:
+            continue
+        visited_dirs.add(folder_real)
         seen_dirs += 1
         base = os.path.basename(folder)
         if base.lower() in _RELATED_SKIP_DIRS or _RELATED_LOCALE_RE.match(base):
             continue
-        if os.path.normcase(folder) == same_norm:
-            continue
-        add_dir(folder, depth)
-        if depth < 2:
+        # exe_dir was already scanned above; still descend into its children.
+        if folder_real != same_norm:
+            add_dir(folder, depth)
+        try:
+            entries = sorted(os.scandir(folder), key=lambda x: x.name.lower())
+        except OSError:
+            entries = []
+        for ent in entries:
             try:
-                for ent in os.scandir(folder):
-                    if ent.is_dir(follow_symlinks=False):
-                        queue.append((ent.path, depth + 1))
+                if ent.is_dir(follow_symlinks=False):
+                    if ent.name.lower() in _RELATED_SKIP_DIRS or _RELATED_LOCALE_RE.match(ent.name):
+                        continue
+                    queue.append((ent.path, depth + 1))
             except OSError:
                 pass
 
     out: list[str] = []
-    names: set[str] = set()
-    for _same, _depth, low, path in sorted(cands):
-        if low in names:
+    seen_paths: set[str] = set()
+    for _same, _depth, _low, path in sorted(cands):
+        key = _norm_key(path)
+        if key in seen_paths:
             continue
-        names.add(low)
+        seen_paths.add(key)
         out.append(path)
-        if len(out) >= limit:
+        if limit_n is not None and len(out) >= limit_n:
             break
     return out
 
@@ -766,6 +795,7 @@ def add_blocked_with_related(
 
     Returns (new_blocked, added_entries).  Already-blocked entries are kept;
     missing helpers are still back-filled for an already-blocked main app.
+    max_related=None means all discovered helpers (subject to caller budget).
     """
     app = str(app_path or "")
     app_key = _norm_key(app)
@@ -778,14 +808,19 @@ def add_blocked_with_related(
         existing[app_key] = entry
         added.append(entry)
 
-    limit = RELATED_MAX if max_related is None else max(0, int(max_related))
+    limit: int | None = None
+    if max_related is not None:
+        try:
+            limit = max(0, int(max_related))
+        except (TypeError, ValueError):
+            limit = None
     skip = set(existing.keys())
     if exclude_keys:
         skip |= {_norm_key(k) for k in exclude_keys if str(k or "").strip()}
     skip.add(app_key)
     count = 0
-    for rel in find_related_executables(app, limit=max(limit, 1) + len(skip)):
-        if count >= limit:
+    for rel in find_related_executables(app):
+        if limit is not None and count >= limit:
             break
         key = _norm_key(rel)
         if not key or key in skip:
@@ -865,17 +900,26 @@ def add_split_with_related(
         raise RuntimeError(i18n.tr(
             "规则数量超过驱动上限 {max}，请先移除部分断网或分流应用", max=MAX_RULES))
 
-    limit = RELATED_MAX if max_related is None else max(0, int(max_related))
+    explicit_limit: int | None = None
+    if max_related is not None:
+        try:
+            explicit_limit = max(0, int(max_related))
+        except (TypeError, ValueError):
+            explicit_limit = 0
+        if explicit_limit == 0:
+            explicit_limit = 0
     existing_keys = {_norm_key(r.get("app", "")) for r in out}
     blocked_keys = {_norm_key(e.get("app", "")) for e in blocked}
     wanted: list[str] = []
-    for rel in find_related_executables(app, limit=RELATED_MAX * 2):
+    for rel in find_related_executables(app):
         rk = _norm_key(rel)
         if rk == key or rk in existing_keys or rk in blocked_keys:
             continue
         wanted.append(rel)
     room = max(0, MAX_RULES - combined_now)
-    take = min(len(wanted), room, limit)
+    take = min(len(wanted), room)
+    if explicit_limit is not None:
+        take = min(take, explicit_limit)
     limited = take < len(wanted)
     for rel in wanted[:take]:
         rule = make_rule(rel)
@@ -899,61 +943,638 @@ _TCP_STATE = {
 }
 
 
-def get_connections_snapshot(names: list[str]) -> list[dict]:
-    if psutil is None or not names:
-        return []
-    name_set = set()
-    for n in names:
-        base = os.path.basename(str(n)).strip().lower()
-        if base.endswith(".exe"):
-            base = base[:-4]
-        if base:
-            name_set.add(base)
-    if not name_set:
-        return []
-
-    proc_map: dict = {}
+def _normalize_ip(ip: str) -> str:
+    s = str(ip or "").strip().split("%", 1)[0]
+    if not s:
+        return ""
     try:
-        for proc in psutil.process_iter(["pid", "name", "exe"]):
-            info = proc.info or {}
-            pname = str(info.get("name") or "").lower()
-            if pname.endswith(".exe"):
-                pname = pname[:-4]
-            if pname and pname in name_set:
-                proc_map[int(info.get("pid") or 0)] = (
-                    str(info.get("name") or ""),
-                    str(info.get("exe") or ""),
-                )
+        import ipaddress
+        addr = ipaddress.ip_address(s)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return str(addr).lower()
     except Exception:
-        return []
-    if not proc_map:
-        return []
+        return s.lower()
 
+
+def _ip_ignored(ip: str) -> bool:
+    s = _normalize_ip(ip)
+    if not s:
+        return True
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(s)
+        return bool(addr.is_loopback or addr.is_unspecified)
+    except Exception:
+        return s.startswith("127.") or s in ("0.0.0.0", "::")
+
+
+def _raw_connection_row(c) -> dict | None:
+    pid = getattr(c, "pid", None)
+    if pid is None:
+        return None
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    laddr, raddr = c.laddr, c.raddr
+    local_ip = str(getattr(laddr, "ip", "") or "") if laddr else ""
+    local_port = int(getattr(laddr, "port", 0) or 0) if laddr else 0
+    remote_ip = str(getattr(raddr, "ip", "") or "") if raddr else ""
+    remote_port = int(getattr(raddr, "port", 0) or 0) if raddr else 0
+    local = f"{local_ip}:{local_port}" if laddr else ""
+    remote = f"{remote_ip}:{remote_port}" if raddr else ""
+    proto = "UDP" if str(getattr(c, "type", "")).lower().endswith("udp") else "TCP"
+    return {
+        "pid": pid, "local": local, "local_ip": local_ip, "local_port": local_port,
+        "remote": remote, "remote_ip": remote_ip, "remote_port": remote_port,
+        "state": _TCP_STATE.get(str(c.status or "").upper(), str(c.status or "")),
+        "proto": proto,
+    }
+
+
+def list_inet_connections() -> list[dict]:
+    """All TCP/UDP socket rows with PIDs (read-only snapshot)."""
+    if psutil is None:
+        return []
     try:
         conns = psutil.net_connections(kind="inet")
     except Exception:
         return []
-
     rows = []
     for c in conns:
-        pid = c.pid
-        if pid is None or pid not in proc_map:
+        row = _raw_connection_row(c)
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def _process_snapshot() -> list[dict]:
+    if psutil is None:
+        return []
+    out: list[dict] = []
+    try:
+        it = psutil.process_iter(["pid", "ppid", "name", "exe"])
+    except Exception:
+        return []
+    for p in it:
+        try:
+            info = p.info or {}
+            pid = int(info.get("pid") or 0)
+            if not pid:
+                continue
+            exe = str(info.get("exe") or "")
+            out.append({
+                "pid": pid,
+                "ppid": int(info.get("ppid") or 0),
+                "name": str(info.get("name") or (os.path.basename(exe) if exe else "")),
+                "exe": exe,
+            })
+        except Exception:
             continue
-        laddr, raddr = c.laddr, c.raddr
-        local_ip = getattr(laddr, "ip", "") if laddr else ""
-        local = f"{local_ip}:{laddr.port}" if laddr else ""
-        remote = f"{raddr.ip}:{raddr.port}" if raddr else ""
+    return out
+
+
+def _service_image_path(binpath: str) -> str:
+    """Extract the executable path from a Windows service ImagePath/binary path."""
+    s = str(binpath or "").strip()
+    if not s:
+        return ""
+    s = os.path.expandvars(s)
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        s = s[1:end] if end > 0 else s[1:]
+    else:
+        m = re.match(r"(.+?\.exe)(?=\s|$)", s, re.IGNORECASE)
+        s = m.group(1) if m else s.split(None, 1)[0]
+    s = s.strip().strip('"')
+    if s.startswith("\\??\\"):
+        s = s[4:]
+    low = s.lower()
+    if low.startswith("\\systemroot\\"):
+        s = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), s[len("\\systemroot\\"):])
+    elif low.startswith("system32\\"):
+        s = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), s)
+    return s
+
+
+def _service_snapshot() -> list[dict]:
+    if psutil is None or not hasattr(psutil, "win_service_iter"):
+        return []
+    out: list[dict] = []
+    try:
+        it = psutil.win_service_iter()
+    except Exception:
+        return []
+    for svc in it:
+        try:
+            d = svc.as_dict() or {}
+            pid = d.get("pid")
+            out.append({
+                "name": str(d.get("name") or ""),
+                "displayName": str(d.get("display_name") or ""),
+                "status": str(d.get("status") or ""),
+                "binpath": str(d.get("binpath") or ""),
+                "image": _service_image_path(d.get("binpath") or ""),
+                "pid": int(pid) if pid else 0,
+            })
+        except Exception:
+            continue
+    return out
+
+
+def get_connections_snapshot(names: list[str], *, connections: list[dict] | None = None,
+                             procs: list[dict] | None = None) -> list[dict]:
+    """Connections owned by processes whose full exe path (or bare app name)
+    matches one of ``names``.  Full paths are matched exactly, so two different
+    msedgewebview2.exe / pwsh.exe / aria2c.exe copies never mix."""
+    if psutil is None or not names:
+        return []
+    path_keys: set[str] = set()
+    name_set: set[str] = set()
+    for n in names:
+        s = str(n or "").strip()
+        if not s:
+            continue
+        if "\\" in s or "/" in s:
+            path_keys.add(_norm_key(s))
+        else:
+            base = s.lower()
+            if base.endswith(".exe"):
+                base = base[:-4]
+            if base:
+                name_set.add(base)
+    if not path_keys and not name_set:
+        return []
+
+    proc_list = procs if procs is not None else _process_snapshot()
+    proc_map: dict[int, tuple[str, str]] = {}
+    for info in proc_list:
+        exe = str(info.get("exe") or "")
+        pname = str(info.get("name") or (os.path.basename(exe) if exe else ""))
+        key = _norm_key(exe) if exe else ""
+        base = pname.lower()
+        if base.endswith(".exe"):
+            base = base[:-4]
+        if (key and key in path_keys) or (base and base in name_set):
+            proc_map[int(info.get("pid") or 0)] = (pname, exe)
+    if not proc_map:
+        return []
+
+    raw = connections if connections is not None else list_inet_connections()
+    rows = []
+    for c in raw:
+        pid = int(c.get("pid") or 0)
+        if pid not in proc_map:
+            continue
         name, path = proc_map[pid]
-        proto = "UDP" if str(getattr(c, "type", "")).lower().endswith("udp") else "TCP"
         rows.append({
             "pid": pid, "name": name, "path": path,
-            "local": local, "local_ip": local_ip, "remote": remote,
-            "state": _TCP_STATE.get(str(c.status or "").upper(), str(c.status or "")),
-            "proto": proto,
+            "local": str(c.get("local") or ""), "local_ip": str(c.get("local_ip") or ""),
+            "remote": str(c.get("remote") or ""), "remote_ip": str(c.get("remote_ip") or ""),
+            "state": str(c.get("state") or ""), "proto": str(c.get("proto") or "TCP"),
         })
     order = {"Established": 0, "Listen": 1, "Bound": 2, "CloseWait": 3, "TimeWait": 4}
     rows.sort(key=lambda r: (order.get(r["state"], 9), r["name"].lower(), r["local"]))
     return rows
+
+
+# ---------------------------------------------------------------------------
+# runtime process-tree / Windows service association, coverage audit and
+# stale-connection detection
+# ---------------------------------------------------------------------------
+
+_ROLE_ORDER = {"app": 0, "service": 1, "helper": 2, "descendant": 3}
+
+
+def _bound_groups(split: list[dict], blocked: list[dict]) -> list[dict]:
+    """Main bound applications and every rule/entry that belongs to their group."""
+    specs: dict[str, dict] = {}
+    order: list[str] = []
+
+    def ensure(app: str) -> dict:
+        key = _norm_key(app)
+        if key not in specs:
+            specs[key] = {"key": key, "app": app, "keys": set(),
+                          "split": False, "blocked": False, "split_rule": None}
+            order.append(key)
+        return specs[key]
+
+    for r in split or []:
+        app = str(r.get("app") or "")
+        if not app or r.get("related"):
+            continue
+        g = ensure(app)
+        g["split"] = True
+        g["keys"].add(_norm_key(app))
+        if g["split_rule"] is None:
+            g["split_rule"] = r
+    for e in blocked or []:
+        app = str(e.get("app") or "")
+        if not app or e.get("related"):
+            continue
+        g = ensure(app)
+        g["blocked"] = True
+        g["keys"].add(_norm_key(app))
+    for r in split or []:
+        app = str(r.get("app") or "")
+        if not app or not r.get("related"):
+            continue
+        g = specs.get(_norm_key(r.get("group") or ""))
+        if g:
+            g["keys"].add(_norm_key(app))
+    for e in blocked or []:
+        app = str(e.get("app") or "")
+        if not app or not e.get("related"):
+            continue
+        g = specs.get(_norm_key(e.get("group") or ""))
+        if g:
+            g["keys"].add(_norm_key(app))
+    return [specs[k] for k in order]
+
+
+def runtime_coverage(split: list[dict], blocked: list[dict], *,
+                     include_static: bool = False,
+                     procs: list[dict] | None = None,
+                     services: list[dict] | None = None,
+                     connections: list[dict] | None = None) -> dict:
+    """Associate running processes, descendants and Windows services with bound
+    apps and report which executables are not yet covered by any rule.
+
+    Seeds: processes whose exe matches the app/group rule, and services whose
+    image is in the group or under the product install root (covers root-level
+    services started by SCM with no GUI parent).  Descendants are followed via
+    PPID.  With ``include_static=True`` product-tree executables are included
+    too, so old bindings made before full-root scanning are back-filled.
+    """
+    groups = _bound_groups(split, blocked)
+    all_bound_keys: set[str] = set()
+    for r in split or []:
+        if r.get("app"):
+            all_bound_keys.add(_norm_key(r["app"]))
+    for e in blocked or []:
+        if e.get("app"):
+            all_bound_keys.add(_norm_key(e["app"]))
+
+    proc_list = procs if procs is not None else _process_snapshot()
+    svc_list = services if services is not None else _service_snapshot()
+    conn_list = connections if connections is not None else list_inet_connections()
+
+    by_pid = {int(p["pid"]): p for p in proc_list if p.get("pid")}
+    children: dict[int, list[int]] = {}
+    by_exe: dict[str, list[int]] = {}
+    for p in proc_list:
+        pid = int(p.get("pid") or 0)
+        if not pid:
+            continue
+        ppid = int(p.get("ppid") or 0)
+        if ppid:
+            children.setdefault(ppid, []).append(pid)
+        exe = str(p.get("exe") or "")
+        if exe:
+            by_exe.setdefault(_norm_key(exe), []).append(pid)
+
+    ips_by_pid: dict[int, set[str]] = {}
+    for c in conn_list:
+        pid = c.get("pid")
+        lip = str(c.get("local_ip") or "")
+        if pid and not _ip_ignored(lip):
+            ips_by_pid.setdefault(int(pid), set()).add(_normalize_ip(lip))
+
+    services_by_pid: dict[int, list[dict]] = {}
+    for s in svc_list:
+        if s.get("pid"):
+            services_by_pid.setdefault(int(s["pid"]), []).append(s)
+
+    group_order = {g["key"]: i for i, g in enumerate(groups)}
+    candidates: list[dict] = []
+    for g in groups:
+        app = g["app"]
+        root = _related_install_root(app)
+        root_key = _norm_key(root) if root else ""
+
+        assoc_services: list[dict] = []
+        service_names_by_key: dict[str, list[str]] = {}
+        for svc in svc_list:
+            img = str(svc.get("image") or "")
+            ikey = _norm_key(img)
+            if not ikey:
+                continue
+            under_root = bool(root_key and (ikey == root_key or ikey.startswith(root_key + os.sep)))
+            if (ikey in g["keys"] or under_root) and os.path.isfile(img):
+                assoc_services.append(svc)
+                service_names_by_key.setdefault(ikey, []).append(str(svc.get("name") or ""))
+
+        seed_role: dict[int, str] = {}
+        for p in proc_list:
+            pid = int(p.get("pid") or 0)
+            exe = str(p.get("exe") or "")
+            ek = _norm_key(exe)
+            if not pid or not ek:
+                continue
+            if ek in g["keys"]:
+                if ek == g["key"]:
+                    role = "app"
+                elif ek in service_names_by_key:
+                    role = "service"
+                else:
+                    role = "helper"
+                seed_role[pid] = role
+        for svc in assoc_services:
+            spid = svc.get("pid")
+            if spid and int(spid) in by_pid:
+                seed_role.setdefault(int(spid), "service")
+
+        assoc_pids: dict[int, str] = dict(seed_role)
+        queue = list(seed_role.keys())
+        visited = set(queue)
+        while queue:
+            pid = queue.pop(0)
+            for cpid in children.get(pid, []):
+                if cpid in visited:
+                    continue
+                visited.add(cpid)
+                cinfo = by_pid.get(cpid) or {}
+                ck = _norm_key(cinfo.get("exe") or "")
+                role = "service" if (ck and ck in service_names_by_key) else "descendant"
+                assoc_pids[cpid] = role
+                queue.append(cpid)
+
+        cand: dict[str, dict] = {}
+
+        def put(path_key: str, path: str, role: str, pids, svc_names) -> None:
+            if not path_key or not path or not _app_path_fits(path):
+                return
+            ent = cand.get(path_key)
+            if ent is None:
+                ent = {"groupKey": g["key"], "app": app, "path": path, "key": path_key,
+                       "name": Path(path).stem, "roles": set(), "pids": set(), "services": set()}
+                cand[path_key] = ent
+            ent["roles"].add(role)
+            ent["pids"].update(int(x) for x in pids if x)
+            ent["services"].update(str(x) for x in svc_names if x)
+
+        for pid, role in assoc_pids.items():
+            p = by_pid.get(pid) or {}
+            exe = str(p.get("exe") or "")
+            if not exe:
+                continue
+            svc_names = [str(s.get("name") or "") for s in services_by_pid.get(pid, [])]
+            put(_norm_key(exe), exe, role, [pid], svc_names)
+        for svc in assoc_services:
+            img = str(svc.get("image") or "")
+            if not img:
+                continue
+            spid = svc.get("pid")
+            put(_norm_key(img), img, "service", [spid] if spid else [], [str(svc.get("name") or "")])
+        if include_static:
+            for sp in find_related_executables(app):
+                sk = _norm_key(sp)
+                put(sk, sp, "helper", by_exe.get(sk, []), [])
+
+        allowed_targets: set[str] = set()
+        if g["split"] and g.get("split_rule") is not None:
+            v4, v6 = rule_family_targets(g["split_rule"])
+            if v4:
+                allowed_targets.add(_normalize_ip(v4))
+            if v6:
+                allowed_targets.add(_normalize_ip(v6))
+        for ent in cand.values():
+            pids = sorted(ent["pids"])
+            local_ips: set[str] = set()
+            for pid in pids:
+                local_ips.update(ips_by_pid.get(pid, set()))
+            roles = sorted(ent["roles"], key=lambda r: _ROLE_ORDER.get(r, 9))
+            role = roles[0] if roles else "descendant"
+            if g["blocked"]:
+                leak_ips = sorted(local_ips)
+            elif g["split"] and allowed_targets:
+                leak_ips = sorted(ip for ip in local_ips if ip not in allowed_targets)
+            else:
+                leak_ips = []
+            candidates.append({
+                "groupKey": g["key"], "app": app, "name": ent["name"],
+                "path": ent["path"], "key": ent["key"], "role": role, "roles": roles,
+                "running": bool(pids), "pids": pids,
+                "services": sorted(ent["services"]),
+                "localIps": sorted(local_ips), "leakIps": leak_ips,
+                "system": _is_windows_system_path(ent["path"]),
+                "covered": ent["key"] in all_bound_keys,
+            })
+
+    candidates.sort(key=lambda c: (
+        group_order.get(c["groupKey"], 9999), 0 if c["running"] else 1,
+        _ROLE_ORDER.get(c["role"], 9), c["name"].lower(), c["path"].lower(),
+    ))
+    return {"candidates": candidates, "boundKeys": all_bound_keys}
+
+
+def _make_related_rule(group: dict, path: str) -> dict:
+    base = dict(group.get("split_rule") or {})
+    rule: dict = {
+        "app": str(path),
+        "target": base.get("target", ""),
+        "iface": base.get("iface"),
+        "ipv4": base.get("ipv4"),
+        "ipv6": base.get("ipv6"),
+        "proto": base.get("proto", "both"),
+        "mode": base.get("mode", "compat"),
+        "enabled": base.get("enabled", 1),
+        "related": True,
+        "group": str(base.get("app") or group.get("app") or ""),
+    }
+    for k in ("ifLuid", "ifaceName", "cutoff", "cutoff_v4", "cutoff_v6"):
+        if k in base:
+            rule[k] = base[k]
+    return rule
+
+
+def backfill_bound_apps(split: list[dict], blocked: list[dict], *,
+                        include_static: bool = False,
+                        procs: list[dict] | None = None,
+                        services: list[dict] | None = None,
+                        connections: list[dict] | None = None
+                        ) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    """Back-fill already-bound apps with newly discovered product helpers,
+    running descendants and services, bounded by the remaining MAX_RULES
+    budget.  Returns (new_split, new_blocked, added_entries, uncovered).
+
+    OS-owned binaries under %SystemRoot% are never auto-added (routing every
+    copy machine-wide would be unsafe); they are reported as uncovered only
+    when they actually own non-loopback connections, together with local IPs.
+    """
+    cov = runtime_coverage(split, blocked, include_static=include_static,
+                           procs=procs, services=services, connections=connections)
+    groups = {g["key"]: g for g in _bound_groups(split, blocked)}
+    new_split = [dict(r) for r in split]
+    new_blocked = [dict(e) for e in blocked]
+    covered = {_norm_key(r.get("app", "")) for r in new_split if r.get("app")}
+    covered |= {_norm_key(e.get("app", "")) for e in new_blocked if e.get("app")}
+    room = max(0, MAX_RULES - len(merge_rules(new_split, new_blocked)))
+    added: list[dict] = []
+    uncovered: list[dict] = []
+    uncovered_keys: set[str] = set()
+
+    for cand in cov["candidates"]:
+        key = cand["key"]
+        if key in covered:
+            continue
+        reason = None
+        if cand.get("system"):
+            if cand.get("localIps"):
+                reason = "system"
+            else:
+                # Never auto-add OS-owned binaries; report only when they
+                # actually own non-loopback traffic.
+                continue
+        elif room <= 0:
+            reason = "budget"
+        if reason:
+            if key not in uncovered_keys:
+                item = dict(cand)
+                item["reason"] = reason
+                grp = groups.get(cand.get("groupKey"))
+                item["blocked"] = bool(grp and grp.get("blocked"))
+                item["split"] = bool(grp and grp.get("split"))
+                uncovered.append(item)
+                uncovered_keys.add(key)
+            continue
+        g = groups.get(cand["groupKey"])
+        if not g:
+            continue
+        if g["blocked"]:
+            entry = {"app": cand["path"], "name": Path(cand["path"]).stem,
+                     "related": True, "group": g["app"]}
+            new_blocked.append(entry)
+            added.append(entry)
+        elif g["split"] and g.get("split_rule") is not None:
+            rule = _make_related_rule(g, cand["path"])
+            new_split.append(rule)
+            added.append(rule)
+        else:
+            continue
+        covered.add(key)
+        room = max(0, room - 1)
+    return new_split, new_blocked, added, uncovered
+
+
+def find_stale_connections(split: list[dict], blocked: list[dict],
+                           rows: list[dict]) -> list[dict]:
+    """Detect post-bind sockets whose local source IP is not the rule target
+    (pre-existing connections created before the app was bound keep the old
+    source address until closed/aborted or the app restarts)."""
+    blocked_keys = {_norm_key(e.get("app", "")) for e in (blocked or []) if e.get("app")}
+    rule_by_key: dict[str, dict] = {}
+    for r in split or []:
+        app = str(r.get("app") or "")
+        key = _norm_key(app)
+        if not app or not key or key in rule_by_key:
+            continue
+        try:
+            if not int(r.get("enabled", 1) or 0):
+                continue
+        except (TypeError, ValueError):
+            pass
+        rule_by_key[key] = r
+
+    out: list[dict] = []
+    for row in rows or []:
+        path = str(row.get("path") or "")
+        rule = rule_by_key.get(_norm_key(path))
+        if rule is None:
+            continue
+        if not row.get("remote"):
+            continue
+        state = str(row.get("state") or "")
+        if state.lower() in ("listen",):
+            continue
+        lip = str(row.get("local_ip") or "")
+        if _ip_ignored(lip):
+            continue
+        v4, v6 = rule_family_targets(rule)
+        allowed = [_normalize_ip(x) for x in (v4, v6) if x]
+        if not allowed:
+            continue
+        if _normalize_ip(lip) in allowed:
+            continue
+        app = str(rule.get("app") or path)
+        out.append({
+            "app": app, "group": str(rule.get("group") or app),
+            "name": Path(app).stem, "path": path,
+            "pid": int(row.get("pid") or 0),
+            "proto": str(row.get("proto") or "TCP"),
+            "local": str(row.get("local") or ""),
+            "localIp": lip, "remote": str(row.get("remote") or ""),
+            "state": state, "target": (v4 or v6 or ""),
+            "blocked": _norm_key(path) in blocked_keys,
+        })
+    out.sort(key=lambda x: (x["name"].lower(), x["pid"], x["proto"], x["local"], x["remote"]))
+    return out
+
+
+def abort_app_flows(app_paths: list[str]) -> dict:
+    """Ask the WFP driver to abort tracked flows for each app path (forces
+    reconnect through the current rules)."""
+    result = {"requested": 0, "ok": 0, "failed": 0}
+    for app in app_paths or []:
+        if not app:
+            continue
+        result["requested"] += 1
+        try:
+            rulectl.abort_app_flows(str(app))
+            result["ok"] += 1
+        except Exception:
+            result["failed"] += 1
+    return result
+
+
+class _MIB_TCPROW(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+    ]
+
+
+def abort_tcp_connections(rows: list[dict]) -> int:
+    """Best-effort IPv4 TCP TCB deletion fallback (also kills flows that were
+    created before the driver started tracking them)."""
+    if os.name != "nt":
+        return 0
+    try:
+        import struct as _struct
+        iphlp = ctypes.WinDLL("iphlpapi")
+        set_tcp_entry = iphlp.SetTcpEntry
+        set_tcp_entry.argtypes = [ctypes.POINTER(_MIB_TCPROW)]
+        set_tcp_entry.restype = wintypes.ULONG
+    except Exception:
+        return 0
+    count = 0
+    for r in rows or []:
+        if str(r.get("proto") or "").upper() != "TCP":
+            continue
+        try:
+            lip, lport = str(r["local"]).rsplit(":", 1)
+            rip, rport = str(r["remote"]).rsplit(":", 1)
+            if not lip or not rip or ":" in lip or ":" in rip:
+                continue
+            lip = _normalize_ip(lip)
+            rip = _normalize_ip(rip)
+            if ":" in lip or ":" in rip:
+                continue
+            row = _MIB_TCPROW()
+            row.dwState = 12  # MIB_TCP_STATE_DELETE_TCB
+            row.dwLocalAddr = _struct.unpack("<I", socket.inet_aton(lip))[0]
+            row.dwLocalPort = socket.htons(int(lport))
+            row.dwRemoteAddr = _struct.unpack("<I", socket.inet_aton(rip))[0]
+            row.dwRemotePort = socket.htons(int(rport))
+            if set_tcp_entry(ctypes.byref(row)) == 0:
+                count += 1
+        except Exception:
+            continue
+    return count
 
 
 _SKIP_EXE_NAMES = {

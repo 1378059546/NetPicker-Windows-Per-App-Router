@@ -119,6 +119,12 @@ class NetPickerBackend(QObject):
         self._installed_apps: list[dict] = []
         self._blocked_apps: list[dict] = []
         self._connections: list[dict] = []
+        self._stale_connections: list[dict] = []
+        self._uncovered_processes: list[dict] = []
+        self._stale_sig: tuple = ()
+        self._runtime_busy = False
+        self._runtime_ts = 0.0
+        self._abort_busy = False
         self._chart_app = ""
         self._app_catalog: list[dict] = []
         self._nic_rates: dict = {}
@@ -229,9 +235,11 @@ class NetPickerBackend(QObject):
             "selectedIp": self._selected_ip,
             "selectedNic": sel.get("name", "") if sel else "",
             "driver": dict(self._driver_status),
+            "staleConnections": [dict(x) for x in self._stale_connections[:80]],
+            "uncoveredProcesses": [dict(x) for x in self._uncovered_processes[:120]],
             "hasRules": bool(combined),
             "chartApp": self._chart_app,
-            "version": "2.6",
+            "version": "2.7",
         }
 
     @Property("QVariantMap", notify=stateChanged)
@@ -572,6 +580,7 @@ class NetPickerBackend(QObject):
                 self._ensure_services()
                 split = core.load_rules()
                 blocked = core.load_blocked()
+                split, blocked, _bf_added = self._backfill_now(split, blocked, include_static=True)
                 if split and core.apply_cutoff(split):
                     core.save_rules(split)
                 combined = core.merge_rules(split, blocked)
@@ -630,6 +639,122 @@ class NetPickerBackend(QObject):
         self._blocked = blocked
         self._driver_status = self._probe_driver()
         return combined
+
+    def _backfill_now(self, split: list[dict], blocked: list[dict],
+                      include_static: bool = False) -> tuple[list[dict], list[dict], int]:
+        """Back-fill existing bindings with newly discovered helpers/services.
+        Caller holds _ops_lock.  Returns (split, blocked, added_count)."""
+        try:
+            new_split, new_blocked, added, uncovered = core.backfill_bound_apps(
+                split, blocked, include_static=include_static)
+        except Exception as e:
+            self._log_error("backfill_bound_apps", e)
+            return split, blocked, 0
+        self._uncovered_processes = uncovered
+        if added:
+            try:
+                core.save_rules(new_split)
+                core.save_blocked(new_blocked)
+            except Exception as e:
+                self._log_error("backfill_save", e)
+        return new_split, new_blocked, len(added)
+
+    def _runtime_sweep(self) -> None:
+        """Periodically re-check running processes/descendants/services for
+        already-bound apps and back-fill missing rules (bounded by budget)."""
+        if self._demo or self._exiting or self._runtime_busy or self._busy or not self._active:
+            return
+        now = time.time()
+        if now - self._runtime_ts < 4.0:
+            return
+        self._runtime_ts = now
+        self._runtime_busy = True
+
+        def work():
+            try:
+                with self._ops_lock:
+                    if self._exiting or not self._active:
+                        return
+                    split = core.load_rules()
+                    blocked = core.load_blocked()
+                    try:
+                        new_split, new_blocked, added, uncovered = core.backfill_bound_apps(
+                            split, blocked, include_static=False)
+                    except Exception as e:
+                        self._log_error("runtime_sweep", e)
+                        return
+                    self._uncovered_processes = uncovered
+                    if added:
+                        self._apply_lists(new_split, new_blocked, push=True)
+                        self._post("split", self._split)
+                        self._post("driver", self._driver_status)
+                        self._post("status", self._t(
+                            "已自动补充 {n} 个关联/运行中进程规则", n=len(added)))
+                        self._post("refresh_all")
+                    self._post("state")
+            except Exception as e:
+                self._log_error("runtime_sweep", e)
+            finally:
+                self._runtime_busy = False
+        threading.Thread(target=work, name="np-qt-runtime", daemon=True).start()
+
+    def _abort_connections(self, app: str = "") -> None:
+        if self._demo or self._exiting or self._abort_busy:
+            return
+        app_key = core._norm_key(app) if app else ""
+        stale_all = [dict(r) for r in self._stale_connections]
+        if app_key:
+            target = [
+                r for r in stale_all
+                if app_key in (
+                    core._norm_key(r.get("app") or ""),
+                    core._norm_key(r.get("path") or ""),
+                    core._norm_key(r.get("group") or ""),
+                )
+            ]
+        else:
+            target = stale_all
+        paths: list[str] = []
+        for r in target:
+            p = str(r.get("path") or r.get("app") or "").strip()
+            if p and p not in paths:
+                paths.append(p)
+        if app_key and "\\" in app:
+            if not any(core._norm_key(p) == app_key for p in paths):
+                paths.append(app)
+        if not paths and not target:
+            self._toast(self._t("当前没有需要断开的旧连接"), "info")
+            return
+        self._abort_busy = True
+        n_rows = len(target)
+
+        def work():
+            try:
+                core.abort_app_flows(paths)
+                killed = core.abort_tcp_connections(target)
+                self._monitor_ts = 0.0
+                msg = self._t(
+                    "已请求断开 {n} 个旧连接，应用将按当前规则重新连接",
+                    n=n_rows or len(paths))
+                if killed:
+                    msg += self._t("（已直接终止 {k} 个连接）", k=killed)
+                self._post("status", msg)
+                self._toast(msg, "success")
+                self._post("state")
+            except Exception as e:
+                self._log_error("abort_connections", e)
+                self._toast(self._t("断开旧连接失败: {e}", e=e), "error")
+            finally:
+                self._abort_busy = False
+        threading.Thread(target=work, name="np-qt-abort", daemon=True).start()
+
+    @Slot()
+    def abortStaleConnections(self) -> None:
+        self._abort_connections("")
+
+    @Slot(str)
+    def abortAppFlows(self, app: str) -> None:
+        self._abort_connections(str(app or ""))
 
     def _default_ip(self) -> str:
         # Prefer the NIC already used by saved rules so new bindings stay on
@@ -769,6 +894,7 @@ class NetPickerBackend(QObject):
                 with self._ops_lock:
                     split = core.load_rules()
                     blocked = core.load_blocked()
+                    split, blocked, _bf_added = self._backfill_now(split, blocked, include_static=True)
                     if split and core.apply_cutoff(split):
                         core.save_rules(split)
                     combined = core.merge_rules(split, blocked)
@@ -899,7 +1025,7 @@ class NetPickerBackend(QObject):
                     msg += self._t("，并从断网列表恢复 {n} 个", n=removed_block)
                 if limited:
                     msg += self._t(
-                        "（受 {max} 条规则上限或数量限制，部分关联程序未加入）",
+                        "（受 {max} 条规则上限限制，部分关联程序未加入）",
                         max=core.MAX_RULES)
                 self._post("status", msg)
                 main_label = sep.join(main_names[:2]) + (etc if len(main_names) > 2 else "")
@@ -1052,15 +1178,13 @@ class NetPickerBackend(QObject):
                         existing_keys = {core._norm_key(e.get("app", "")) for e in out}
                         split_keys = {core._norm_key(r.get("app", "")) for r in split}
                         wanted = [
-                            r for r in core.find_related_executables(app, limit=core.RELATED_MAX * 2)
+                            r for r in core.find_related_executables(app)
                             if core._norm_key(r) not in existing_keys
                             and core._norm_key(r) != key
                         ]
                         room = max(0, core.MAX_RULES - combined_len)
                         take = 0
                         for rel in wanted:
-                            if take >= core.RELATED_MAX:
-                                break
                             cost = 0 if core._norm_key(rel) in split_keys else 1
                             if cost > room:
                                 break
@@ -1372,6 +1496,26 @@ class NetPickerBackend(QObject):
         self.stateChanged.emit()
         if self._auto_refresh:
             self._monitor_tick()
+            self._runtime_sweep()
+
+    def _notify_stale(self, stale: list[dict]) -> None:
+        apps = sorted({
+            core._norm_key(r.get("app") or r.get("path") or "")
+            for r in (stale or [])
+            if r.get("app") or r.get("path")
+        })
+        sig = tuple(apps)
+        if not sig:
+            self._stale_sig = ()
+            return
+        if sig == self._stale_sig:
+            return
+        self._stale_sig = sig
+        msg = self._t(
+            "检测到 {n} 个应用仍有旧连接未走目标网卡，请重启应用或点击“断开旧连接”",
+            n=len(sig))
+        self._toast(msg, "danger")
+        self._post("status", msg)
 
     def _monitor_tick(self) -> None:
         if self._exiting or self._monitor_busy:
@@ -1381,13 +1525,20 @@ class NetPickerBackend(QObject):
             return
         names = [str(r.get("app") or "") for r in self._split if r.get("app")]
         if not names and not self._chart_app:
+            if self._stale_connections or self._stale_sig:
+                self._stale_connections = []
+                self._stale_sig = ()
+                self.stateChanged.emit()
             return
         self._monitor_busy = True
         self._monitor_ts = now
         chart_app = self._chart_app
+        active_now = self._active
+        split_snapshot = list(self._split)
+        blocked_snapshot = list(self._blocked)
         apps: list[str] = []
         seen_apps: set[str] = set()
-        for r in self._split:
+        for r in split_snapshot:
             app = str(r.get("app") or "")
             if app and app not in seen_apps:
                 seen_apps.add(app)
@@ -1395,19 +1546,23 @@ class NetPickerBackend(QObject):
 
         def work():
             rows, err, samples_by_app = [], None, {}
+            stale: list[dict] = []
             try:
                 rows = core.get_connections_snapshot(names)
             except Exception as e:
                 err = str(e)
+            if active_now:
+                try:
+                    stale = core.find_stale_connections(split_snapshot, blocked_snapshot, rows)
+                except Exception as e:
+                    self._log_error("find_stale_connections", e)
             # Sample every bound rule, not just the first 10: a main app can sit
-            # behind a long block of related helper rules (e.g. Edge after 8
-            # GameViewer helpers) and must still show its live throughput.
+            # behind a long block of related helper rules and must still show
+            # its live throughput.  Match complete paths, never just file names.
             for app in apps:
                 try:
-                    base = os.path.basename(app).lower()
-                    key = base[:-4] if base.endswith(".exe") else base
-                    app_rows = [x for x in rows if x["name"].lower() == key
-                                or os.path.basename(str(x.get("path", ""))).lower() == base]
+                    app_key = core._norm_key(app)
+                    app_rows = [x for x in rows if core._norm_key(x.get("path", "")) == app_key]
                     if not app_rows:
                         continue
                     samples = core.sample_app_bytes(app_rows)
@@ -1415,14 +1570,23 @@ class NetPickerBackend(QObject):
                         samples_by_app[app] = samples
                 except Exception:
                     continue
-            self._post("monitor", (rows, err, samples_by_app, chart_app, time.time()))
-        threading.Thread(target=work, daemon=True).start()
+            self._post("monitor", (rows, err, samples_by_app, chart_app, time.time(), stale))
+        threading.Thread(target=work, name="np-qt-monitor", daemon=True).start()
 
     def _handle_monitor(self, payload) -> None:
         self._monitor_busy = False
-        rows, err, samples_by_app, chart_app, now = payload
+        if len(payload) >= 6:
+            rows, err, samples_by_app, chart_app, now, stale = payload[:6]
+        else:
+            rows, err, samples_by_app, chart_app, now = payload[:5]
+            stale = []
         self._connections = rows[:300]
         self.connectionsChanged.emit()
+        old_stale = self._stale_connections
+        self._stale_connections = [dict(x) for x in (stale or [])]
+        if self._stale_connections != old_stale:
+            self.stateChanged.emit()
+        self._notify_stale(self._stale_connections)
         if err:
             self._status = self._t("读取连接失败: {err}", err=err)
             self.stateChanged.emit()

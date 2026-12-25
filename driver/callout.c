@@ -12,11 +12,11 @@
 
 static PNP_DEVICE_CONTEXT g_Ctx = NULL;
 
-/* ALE_APP_ID blob is a WCHAR path, not necessarily NUL-terminated.
- * PoC-1 simplification: match on the file-name component only
- * (works for both \device\harddiskvolumeN\... and C:\... forms).
- * PoC-2 replaces this with full normalized-path rule matching.
- */
+/* ALE_APP_ID blob is a WCHAR path, not necessarily NUL-terminated.  Rules are
+ * matched against the complete normalized DOS path: NT device paths
+ * (\Device\HarddiskVolumeN\...) are translated through the drive map built at
+ * PASSIVE_LEVEL, so same-named executables in other product folders never
+ * share a rule.  There is no file-name fallback for full-path rules. */
 static BOOLEAN NpGetAppPathFromValue(
     _In_ const FWP_VALUE0* AppIdValue,
     _Out_ PUNICODE_STRING AppPath)
@@ -43,6 +43,179 @@ static BOOLEAN NpGetAppPathFromValue(
     return AppPath->Length >= sizeof(WCHAR);
 }
 
+static WCHAR NpUpcaseChar(_In_ WCHAR c)
+{
+    if (c >= L'a' && c <= L'z') {
+        return (WCHAR)(c - (L'a' - L'A'));
+    }
+    return c;
+}
+
+static BOOLEAN NpStartsWithInsensitive(
+    _In_reads_(BufChars) const WCHAR* Buf,
+    _In_ ULONG BufChars,
+    _In_ const WCHAR* Prefix)
+{
+    ULONG i = 0;
+    while (Prefix[i] != 0) {
+        if (i >= BufChars) return FALSE;
+        if (NpUpcaseChar(Buf[i]) != NpUpcaseChar(Prefix[i])) return FALSE;
+        i++;
+    }
+    return TRUE;
+}
+
+static BOOLEAN NpIsPathSep(_In_ WCHAR c)
+{
+    return (c == L'\\' || c == L'/') ? TRUE : FALSE;
+}
+
+/* Build drive-letter <-> NT device prefix map (PASSIVE_LEVEL only).  Called
+ * during device creation and refreshed by control IOCTLs so volumes mounted
+ * after driver load are resolved too. */
+VOID NpRefreshDriveMap(_In_ PNP_DEVICE_CONTEXT Ctx)
+{
+    NP_DRIVE_MAP_ENTRY tmp[NETPICKER_MAX_DRIVES];
+    WCHAR letter;
+    static const WCHAR volumePrefix[] = L"\\Device\\HarddiskVolume";
+
+    if (!Ctx) return;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+
+    RtlZeroMemory(tmp, sizeof(tmp));
+    for (letter = L'A'; letter <= L'Z'; letter++) {
+        WCHAR nameBuf[8];
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES oa;
+        HANDLE link = NULL;
+        NTSTATUS status;
+        WCHAR targetBuf[NETPICKER_MAX_DEVICE_PREFIX + 1];
+        UNICODE_STRING target;
+        USHORT chars;
+        NP_DRIVE_MAP_ENTRY* ent;
+
+        nameBuf[0] = L'\\';
+        nameBuf[1] = L'?';
+        nameBuf[2] = L'?';
+        nameBuf[3] = L'\\';
+        nameBuf[4] = letter;
+        nameBuf[5] = L':';
+        nameBuf[6] = 0;
+        RtlInitUnicodeString(&name, nameBuf);
+        InitializeObjectAttributes(&oa, &name,
+            OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        status = ZwOpenSymbolicLinkObject(&link, GENERIC_READ, &oa);
+        if (!NT_SUCCESS(status)) {
+            continue;
+        }
+        target.Buffer = targetBuf;
+        target.Length = 0;
+        target.MaximumLength = (USHORT)(sizeof(targetBuf) - sizeof(WCHAR));
+        status = ZwQuerySymbolicLinkObject(link, &target, NULL);
+        ZwClose(link);
+        if (!NT_SUCCESS(status) || target.Length < sizeof(WCHAR)) {
+            continue;
+        }
+        chars = (USHORT)(target.Length / sizeof(WCHAR));
+        while (chars > 0 && (targetBuf[chars - 1] == 0 || targetBuf[chars - 1] == L' ')) {
+            chars--;
+        }
+        if (chars == 0 || chars >= NETPICKER_MAX_DEVICE_PREFIX) {
+            continue;
+        }
+        if (!NpStartsWithInsensitive(targetBuf, chars, volumePrefix)) {
+            continue;
+        }
+        ent = &tmp[letter - L'A'];
+        ent->valid = 1;
+        ent->letter = letter;
+        ent->prefixChars = chars;
+        RtlCopyMemory(ent->prefix, targetBuf, (ULONG)chars * sizeof(WCHAR));
+        ent->prefix[chars] = 0;
+    }
+
+    WdfSpinLockAcquire(Ctx->RuleLock);
+    RtlCopyMemory(Ctx->Drives, tmp, sizeof(tmp));
+    WdfSpinLockRelease(Ctx->RuleLock);
+}
+
+/* Canonicalize a path to a DOS form (drive letter prefix) and validate the
+ * 519-char max rule path length.  Caller must hold RuleLock (protects the
+ * drive map).  Returns FALSE for empty, too long, or unmapped device paths. */
+static BOOLEAN NpNormalizePathLocked(
+    _In_ PNP_DEVICE_CONTEXT Ctx,
+    _In_ PCUNICODE_STRING In,
+    _Out_writes_(MaxChars) PWCHAR Out,
+    _In_ ULONG MaxChars,
+    _Out_ PULONG OutChars)
+{
+    ULONG chars, start = 0, n = 0, i, j;
+    WCHAR c;
+    static const WCHAR volumePrefix[] = L"\\Device\\HarddiskVolume";
+    static const WCHAR mupPrefix[] = L"\\Device\\Mup";
+
+    if (!In || !In->Buffer || In->Length < sizeof(WCHAR)) return FALSE;
+    chars = (ULONG)(In->Length / sizeof(WCHAR));
+    while (chars > 0 && In->Buffer[chars - 1] == L'\0') chars--;
+    if (chars == 0) return FALSE;
+
+    /* Strip Win32 \\?\ and NT \??\ prefixes. */
+    if (chars >= 4 && NpIsPathSep(In->Buffer[0]) && NpIsPathSep(In->Buffer[1]) &&
+        In->Buffer[2] == L'?' && NpIsPathSep(In->Buffer[3])) {
+        start = 4;
+    } else if (chars >= 4 && NpIsPathSep(In->Buffer[0]) && In->Buffer[1] == L'?' &&
+               In->Buffer[2] == L'?' && NpIsPathSep(In->Buffer[3])) {
+        start = 4;
+    }
+    if (start >= chars) return FALSE;
+
+    if (NpStartsWithInsensitive(In->Buffer + start, chars - start, volumePrefix)) {
+        BOOLEAN mapped = FALSE;
+        for (i = 0; i < NETPICKER_MAX_DRIVES; i++) {
+            NP_DRIVE_MAP_ENTRY* d = &Ctx->Drives[i];
+            BOOLEAN eq = TRUE;
+            if (!d->valid || d->prefixChars == 0) continue;
+            if ((ULONG)d->prefixChars > chars - start) continue;
+            for (j = 0; j < d->prefixChars; j++) {
+                if (NpUpcaseChar(In->Buffer[start + j]) !=
+                    NpUpcaseChar(d->prefix[j])) {
+                    eq = FALSE;
+                    break;
+                }
+            }
+            if (!eq) continue;
+            if (start + d->prefixChars < chars &&
+                !NpIsPathSep(In->Buffer[start + d->prefixChars])) {
+                continue;
+            }
+            if (n + 3 >= MaxChars) return FALSE;
+            Out[n++] = d->letter;
+            Out[n++] = L':';
+            start += d->prefixChars;
+            mapped = TRUE;
+            break;
+        }
+        if (!mapped) return FALSE;
+    } else if (NpStartsWithInsensitive(In->Buffer + start, chars - start, mupPrefix)) {
+        ULONG plen = (ULONG)((sizeof(mupPrefix) / sizeof(WCHAR)) - 1);
+        if (chars - start == plen) return FALSE;
+        if (n + 2 >= MaxChars) return FALSE;
+        Out[n++] = L'\\';
+        start += plen;
+    }
+
+    for (i = start; i < chars; i++) {
+        c = In->Buffer[i];
+        if (c == L'/') c = L'\\';
+        if (n + 1 >= MaxChars) return FALSE;
+        Out[n++] = c;
+    }
+    if (n == 0) return FALSE;
+    Out[n] = 0;
+    *OutChars = n;
+    return TRUE;
+}
+
 static VOID NpGetFileName(_In_ PCUNICODE_STRING AppPath, _Out_ PUNICODE_STRING FileName)
 {
     USHORT i, lastSlashBytes = 0;
@@ -56,72 +229,149 @@ static VOID NpGetFileName(_In_ PCUNICODE_STRING AppPath, _Out_ PUNICODE_STRING F
     FileName->MaximumLength = FileName->Length;
 }
 
-static BOOLEAN NpUnicodeEndsWithInsensitive(_In_ PCUNICODE_STRING Str, _In_ PCUNICODE_STRING Suffix)
+#define NP_FLOW_HASH_SEED   1469598103934665603ULL
+#define NP_FLOW_HASH_PRIME  1099511628211ULL
+
+static UINT64 NpHashFlowChars(_In_reads_(Count) const WCHAR* Buf, _In_ ULONG Count)
 {
-    UNICODE_STRING tail;
-    USHORT chars, suffixChars;
-    if (Str->Length < Suffix->Length) return FALSE;
-    chars = Str->Length / sizeof(WCHAR);
-    suffixChars = Suffix->Length / sizeof(WCHAR);
-    tail.Buffer = Str->Buffer + (chars - suffixChars);
-    tail.Length = Suffix->Length;
-    tail.MaximumLength = Suffix->Length;
-    return RtlEqualUnicodeString(&tail, Suffix, TRUE) ? TRUE : FALSE;
+    UINT64 h = NP_FLOW_HASH_SEED;
+    ULONG i;
+    for (i = 0; i < Count; i++) {
+        WCHAR c = Buf[i];
+        if (c >= L'A' && c <= L'Z') c = (WCHAR)(c + (L'a' - L'A'));
+        h ^= (UINT64)(USHORT)c;
+        h *= NP_FLOW_HASH_PRIME;
+    }
+    return h;
 }
 
-static BOOLEAN NpMatchRuleApp(_In_ PCUNICODE_STRING RuleApp, _In_ PCUNICODE_STRING AppPath)
+/* Precompute canonical hashes for a rule.  Caller holds RuleLock (protects the
+ * drive map).  A rule that is just "*" matches every app; a rule without a
+ * path separator matches by base file name only (legacy/manual rule); every
+ * other rule matches one complete canonical DOS path and never a same-named
+ * executable in another folder. */
+VOID NpPrepareRuleEntry(_In_ PNP_DEVICE_CONTEXT Ctx, _Inout_ PNP_RULE_ENTRY Rule)
 {
-    UNICODE_STRING fileName;
-    UNICODE_STRING rule = *RuleApp;
-    USHORT i;
-    BOOLEAN ruleHasSlash = FALSE;
+    WCHAR canon[NETPICKER_MAX_PATH_CHARS];
+    UNICODE_STRING raw;
+    ULONG chars = 0, n = 0, baseStart = 0, i;
 
-    /* trim trailing NULs/spaces not expected, but be safe */
-    while (rule.Length >= sizeof(WCHAR) && rule.Buffer[(rule.Length / sizeof(WCHAR)) - 1] == L'\0') {
-        rule.Length -= sizeof(WCHAR);
-    }
-    if (rule.Length == 0) return FALSE;
-    if (rule.Length == sizeof(WCHAR) && rule.Buffer[0] == L'*') return TRUE;
+    Rule->appPathHash = 0;
+    Rule->baseNameHash = 0;
+    Rule->hasSlash = 0;
+    Rule->wildcard = 0;
+    Rule->pathValid = 0;
 
-    for (i = 0; i < rule.Length / sizeof(WCHAR); i++) {
-        if (rule.Buffer[i] == L'\\') { ruleHasSlash = TRUE; break; }
+    while (chars < NETPICKER_MAX_PATH_CHARS && Rule->appPath[chars] != 0) chars++;
+    if (chars == 0) return;
+    if (chars == 1 && Rule->appPath[0] == L'*') {
+        Rule->wildcard = 1;
+        Rule->pathValid = 1;
+        return;
     }
-
-    NpGetFileName(AppPath, &fileName);
-    if (!ruleHasSlash) {
-        /* filename-only match */
-        return RtlEqualUnicodeString(&fileName, &rule, TRUE) ? TRUE : FALSE;
+    raw.Buffer = Rule->appPath;
+    raw.Length = (USHORT)(chars * sizeof(WCHAR));
+    raw.MaximumLength = raw.Length;
+    if (!NpNormalizePathLocked(Ctx, &raw, canon, NETPICKER_MAX_PATH_CHARS, &n)) {
+        return;
     }
-
-    /* Full path: exact match, or suffix match (handles C:\... vs \device\harddiskvolume...\...). */
-    if (RtlEqualUnicodeString(AppPath, &rule, TRUE)) return TRUE;
-    if (NpUnicodeEndsWithInsensitive(AppPath, &rule)) return TRUE;
-    /* Kernel ALE app id may use an NT device path (\Device\HarddiskVolumeN\...).
-     * Only in that case fall back to the file name; a regular DOS/UNC path must
-     * match the rule path so two different apps with the same exe name never
-     * inherit each other's rule. */
-    if (AppPath->Length >= sizeof(WCHAR) && AppPath->Buffer[0] == L'\\' &&
-        (AppPath->Length < 2 * sizeof(WCHAR) || AppPath->Buffer[1] != L'\\')) {
-        UNICODE_STRING ruleFile;
-        NpGetFileName(&rule, &ruleFile);
-        if (ruleFile.Length > 0 && RtlEqualUnicodeString(&fileName, &ruleFile, TRUE)) return TRUE;
+    for (i = 0; i < n; i++) {
+        if (canon[i] == L'\\') {
+            Rule->hasSlash = 1;
+            baseStart = i + 1;
+        }
     }
-    return FALSE;
+    Rule->appPathHash = NpHashFlowChars(canon, n);
+    Rule->baseNameHash = NpHashFlowChars(canon + baseStart, n - baseStart);
+    Rule->pathValid = 1;
 }
 
-static BOOLEAN NpMatchAppFileName(
+/* Normalize an app id from an ALE classify value.  Caller holds RuleLock. */
+static BOOLEAN NpNormalizeAppValueLocked(
     _In_ PNP_DEVICE_CONTEXT Ctx,
-    _In_ const FWP_VALUE0* AppIdValue)
+    _In_ const FWP_VALUE0* AppIdValue,
+    _Out_writes_(MaxChars) PWCHAR Out,
+    _In_ ULONG MaxChars,
+    _Out_ PULONG OutChars)
 {
     UNICODE_STRING appPath;
-    UNICODE_STRING target;
-    if (!Ctx || !Ctx->HardcodedEnabled || !Ctx->HardcodedAppPath[0]) {
+
+    *OutChars = 0;
+    if (!NpGetAppPathFromValue(AppIdValue, &appPath)) return FALSE;
+    return NpNormalizePathLocked(Ctx, &appPath, Out, MaxChars, OutChars);
+}
+
+static BOOLEAN NpAppHashesLocked(
+    _In_ PNP_DEVICE_CONTEXT Ctx,
+    _In_ const FWP_VALUE0* AppIdValue,
+    _Out_ UINT64* PathHash,
+    _Out_ UINT64* BaseHash)
+{
+    WCHAR canon[NETPICKER_MAX_PATH_CHARS];
+    ULONG n = 0, baseStart = 0, i;
+
+    *PathHash = 0;
+    *BaseHash = 0;
+    if (!NpNormalizeAppValueLocked(Ctx, AppIdValue, canon, NETPICKER_MAX_PATH_CHARS, &n)) {
         return FALSE;
     }
-    RtlInitUnicodeString(&target, Ctx->HardcodedAppPath);
-    if (target.Length == sizeof(WCHAR) && target.Buffer[0] == L'*') return TRUE;
-    if (!NpGetAppPathFromValue(AppIdValue, &appPath)) return FALSE;
-    return NpMatchRuleApp(&target, &appPath);
+    for (i = 0; i < n; i++) {
+        if (canon[i] == L'\\') baseStart = i + 1;
+    }
+    *PathHash = NpHashFlowChars(canon, n);
+    *BaseHash = NpHashFlowChars(canon + baseStart, n - baseStart);
+    return TRUE;
+}
+
+/* Full-path rule match (caller holds RuleLock for the drive map).  A rule
+ * that contains a path separator must match the complete normalized path
+ * exactly; only an explicitly filename-only rule (no separator) matches by
+ * base file name. */
+static BOOLEAN NpMatchRuleApp(
+    _In_ PNP_DEVICE_CONTEXT Ctx,
+    _In_ PCUNICODE_STRING RuleApp,
+    _In_ PCUNICODE_STRING AppPath)
+{
+    WCHAR ruleBuf[NETPICKER_MAX_PATH_CHARS];
+    WCHAR appBuf[NETPICKER_MAX_PATH_CHARS];
+    UNICODE_STRING ruleNorm, appNorm, fileName;
+    ULONG ruleChars = 0, appChars = 0, i;
+    USHORT rawRuleChars;
+    BOOLEAN ruleHasSlash = FALSE;
+
+    if (!RuleApp || !RuleApp->Buffer || RuleApp->Length < sizeof(WCHAR)) return FALSE;
+    rawRuleChars = (USHORT)(RuleApp->Length / sizeof(WCHAR));
+    while (rawRuleChars > 0 && RuleApp->Buffer[rawRuleChars - 1] == L'\0') {
+        rawRuleChars--;
+    }
+    if (rawRuleChars == 0) return FALSE;
+    if (rawRuleChars == 1 && RuleApp->Buffer[0] == L'*') return TRUE;
+
+    if (!NpNormalizePathLocked(Ctx, RuleApp, ruleBuf, NETPICKER_MAX_PATH_CHARS, &ruleChars)) {
+        return FALSE;
+    }
+    if (!NpNormalizePathLocked(Ctx, AppPath, appBuf, NETPICKER_MAX_PATH_CHARS, &appChars)) {
+        return FALSE;
+    }
+
+    for (i = 0; i < ruleChars; i++) {
+        if (ruleBuf[i] == L'\\') {
+            ruleHasSlash = TRUE;
+            break;
+        }
+    }
+    ruleNorm.Buffer = ruleBuf;
+    ruleNorm.Length = (USHORT)(ruleChars * sizeof(WCHAR));
+    ruleNorm.MaximumLength = ruleNorm.Length;
+    appNorm.Buffer = appBuf;
+    appNorm.Length = (USHORT)(appChars * sizeof(WCHAR));
+    appNorm.MaximumLength = appNorm.Length;
+
+    if (!ruleHasSlash) {
+        NpGetFileName(&appNorm, &fileName);
+        return RtlEqualUnicodeString(&fileName, &ruleNorm, TRUE) ? TRUE : FALSE;
+    }
+    return RtlEqualUnicodeString(&appNorm, &ruleNorm, TRUE) ? TRUE : FALSE;
 }
 
 /* PoC-3: rule match result (target + whether explicit binds may be rewritten). */
@@ -139,7 +389,10 @@ static BOOLEAN NpMatchAnyRuleV4(
     _Out_ NP_RULE_MATCH* Match)
 {
     UNICODE_STRING appPath;
-    ULONG i;
+    WCHAR appCanon[NETPICKER_MAX_PATH_CHARS];
+    ULONG appChars = 0, i;
+    UINT64 appPathHash = 0, appBaseHash = 0;
+    BOOLEAN appValid = FALSE;
     BOOLEAN matched = FALSE;
 
     Match->v4Addr = 0;
@@ -153,11 +406,20 @@ static BOOLEAN NpMatchAnyRuleV4(
     }
 
     WdfSpinLockAcquire(Ctx->RuleLock);
+    if (NpNormalizePathLocked(Ctx, &appPath, appCanon, NETPICKER_MAX_PATH_CHARS, &appChars)) {
+        ULONG baseStart = 0;
+        appValid = TRUE;
+        for (i = 0; i < appChars; i++) {
+            if (appCanon[i] == L'\\') baseStart = i + 1;
+        }
+        appPathHash = NpHashFlowChars(appCanon, appChars);
+        appBaseHash = NpHashFlowChars(appCanon + baseStart, appChars - baseStart);
+    }
     for (i = 0; i < Ctx->RuleCount; i++) {
         NP_RULE_ENTRY* r = &Ctx->Rules[i];
-        UNICODE_STRING ruleApp;
         UINT32 protoMask = 0;
-        if (!r->enabled) continue;
+        BOOLEAN hit;
+        if (!r->enabled || !r->pathValid) continue;
         /* Family coverage is decided by the target address below: a rule that
          * only has an IPv6 target blocks IPv4 for that app (fail closed) so a
          * bound application can never leak through another NIC. */
@@ -167,8 +429,16 @@ static BOOLEAN NpMatchAnyRuleV4(
             if (Proto == IPPROTO_UDP && !(protoMask & 0x2)) continue;
             if (Proto != IPPROTO_TCP && Proto != IPPROTO_UDP) continue;
         }
-        RtlInitUnicodeString(&ruleApp, r->appPath);
-        if (!NpMatchRuleApp(&ruleApp, &appPath)) continue;
+        if (r->wildcard) {
+            hit = TRUE;
+        } else if (!appValid) {
+            continue;
+        } else if (r->hasSlash) {
+            hit = (r->appPathHash == appPathHash) ? TRUE : FALSE;
+        } else {
+            hit = (r->baseNameHash == appBaseHash) ? TRUE : FALSE;
+        }
+        if (!hit) continue;
         Match->v4Addr = r->v4Addr;
         Match->mode = r->mode;
         Match->cutoff = r->cutoff;
@@ -191,11 +461,17 @@ static BOOLEAN NpMatchAnyRuleV4(
             Match->cutoff = 0;
             return TRUE;
         }
-        if (appPath.Length > 0 && NpMatchRuleApp(&target, &appPath)) {
-            Match->v4Addr = Ctx->HardcodedV4Addr;
-            Match->mode = NETPICKER_RULE_MODE_COMPAT;
-            Match->cutoff = 0;
-            return TRUE;
+        if (appPath.Length > 0) {
+            BOOLEAN hit;
+            WdfSpinLockAcquire(Ctx->RuleLock);
+            hit = NpMatchRuleApp(Ctx, &target, &appPath);
+            WdfSpinLockRelease(Ctx->RuleLock);
+            if (hit) {
+                Match->v4Addr = Ctx->HardcodedV4Addr;
+                Match->mode = NETPICKER_RULE_MODE_COMPAT;
+                Match->cutoff = 0;
+                return TRUE;
+            }
         }
     }
     return FALSE;
@@ -245,7 +521,10 @@ static BOOLEAN NpMatchAnyRuleV6(
     _Out_ NP_RULE_MATCH_V6* Match)
 {
     UNICODE_STRING appPath;
-    ULONG i;
+    WCHAR appCanon[NETPICKER_MAX_PATH_CHARS];
+    ULONG appChars = 0, i;
+    UINT64 appPathHash = 0, appBaseHash = 0;
+    BOOLEAN appValid = FALSE;
     BOOLEAN matched = FALSE;
 
     RtlZeroMemory(Match, sizeof(*Match));
@@ -256,19 +535,36 @@ static BOOLEAN NpMatchAnyRuleV6(
     }
 
     WdfSpinLockAcquire(Ctx->RuleLock);
+    if (NpNormalizePathLocked(Ctx, &appPath, appCanon, NETPICKER_MAX_PATH_CHARS, &appChars)) {
+        ULONG baseStart = 0;
+        appValid = TRUE;
+        for (i = 0; i < appChars; i++) {
+            if (appCanon[i] == L'\\') baseStart = i + 1;
+        }
+        appPathHash = NpHashFlowChars(appCanon, appChars);
+        appBaseHash = NpHashFlowChars(appCanon + baseStart, appChars - baseStart);
+    }
     for (i = 0; i < Ctx->RuleCount; i++) {
         NP_RULE_ENTRY* r = &Ctx->Rules[i];
-        UNICODE_STRING ruleApp;
         UINT32 protoMask = 0;
-        if (!r->enabled) continue;
+        BOOLEAN hit;
+        if (!r->enabled || !r->pathValid) continue;
         if (r->protocols != 0) {
             protoMask = r->protocols;
             if (Proto == IPPROTO_TCP && !(protoMask & 0x1)) continue;
             if (Proto == IPPROTO_UDP && !(protoMask & 0x2)) continue;
             if (Proto != IPPROTO_TCP && Proto != IPPROTO_UDP) continue;
         }
-        RtlInitUnicodeString(&ruleApp, r->appPath);
-        if (!NpMatchRuleApp(&ruleApp, &appPath)) continue;
+        if (r->wildcard) {
+            hit = TRUE;
+        } else if (!appValid) {
+            continue;
+        } else if (r->hasSlash) {
+            hit = (r->appPathHash == appPathHash) ? TRUE : FALSE;
+        } else {
+            hit = (r->baseNameHash == appBaseHash) ? TRUE : FALSE;
+        }
+        if (!hit) continue;
         RtlCopyMemory(Match->v6Addr, r->v6Addr, 16);
         Match->mode = r->mode;
         Match->cutoff = r->cutoff;
@@ -285,50 +581,9 @@ static BOOLEAN NpMatchAnyRuleV6(
 /* ---------- Flow tracking for immediate "cut network" ----------
  *
  * ALE_AUTH_CONNECT only decides about new flows. To also stop flows that are
- * already established when the user blocks an app, remember permitted flows
- * in a compact direct-mapped table (flow handle + hashes of the app path).
- * Pushing a rule with a zero target for a family (what the GUI's "block app"
- * does) then calls FwpsFlowAbort0 for every matching tracked flow. */
-#define NP_FLOW_HASH_SEED   1469598103934665603ULL
-#define NP_FLOW_HASH_PRIME  1099511628211ULL
-
-static UINT64 NpHashFlowChars(_In_reads_(Count) const WCHAR* Buf, _In_ ULONG Count)
-{
-    UINT64 h = NP_FLOW_HASH_SEED;
-    ULONG i;
-    for (i = 0; i < Count; i++) {
-        WCHAR c = Buf[i];
-        if (c >= L'A' && c <= L'Z') c = (WCHAR)(c + (L'a' - L'A'));
-        h ^= (UINT64)(USHORT)c;
-        h *= NP_FLOW_HASH_PRIME;
-    }
-    return h;
-}
-
-static BOOLEAN NpFlowAppHashes(
-    _In_ const FWP_VALUE0* AppIdValue,
-    _In_ UINT32 MaxChars,
-    _Out_ UINT64* PathHash,
-    _Out_ UINT64* BaseHash,
-    _Out_ UINT8* AppIsNtPath)
-{
-    UNICODE_STRING appPath;
-    ULONG chars, baseStart = 0, i;
-
-    if (!NpGetAppPathFromValue(AppIdValue, &appPath)) return FALSE;
-    chars = (ULONG)(appPath.Length / sizeof(WCHAR));
-    if (chars == 0) return FALSE;
-    if (MaxChars != 0 && chars > MaxChars) chars = MaxChars;
-    for (i = 0; i < chars; i++) {
-        if (appPath.Buffer[i] == L'\\') baseStart = i + 1;
-    }
-    *PathHash = NpHashFlowChars(appPath.Buffer, chars);
-    *BaseHash = NpHashFlowChars(appPath.Buffer + baseStart, chars - baseStart);
-    *AppIsNtPath = (appPath.Buffer[0] == L'\\' &&
-                    (chars < 2 || appPath.Buffer[1] != L'\\')) ? 1 : 0;
-    return TRUE;
-}
-
+ * already established when the user blocks an app (or force stale pre-bind
+ * sockets to reconnect), remember permitted flows in a compact direct-mapped
+ * table (flow handle + hashes of the complete canonical app path). */
 static VOID NpTrackFlow(
     _In_ PNP_DEVICE_CONTEXT Ctx,
     _In_ const FWPS_INCOMING_METADATA_VALUES0* Meta,
@@ -340,41 +595,60 @@ static VOID NpTrackFlow(
 {
     NP_TRACKED_FLOW* e;
     UINT64 flowId, pathHash, baseHash, token, mix;
-    UINT8 isNtPath = 0;
     ULONG idx;
     NTSTATUS status;
 
     if (!Meta || !FWPS_IS_METADATA_FIELD_PRESENT(Meta, FWPS_METADATA_FIELD_FLOW_HANDLE)) return;
     flowId = Meta->flowHandle;
     if (flowId == 0) return;
-    if (!NpFlowAppHashes(AppIdValue, NETPICKER_MAX_PATH_CHARS, &pathHash, &baseHash, &isNtPath)) return;
 
     mix = flowId ^ (flowId >> 17) ^ (flowId >> 33);
     idx = (ULONG)(mix & (NETPICKER_MAX_TRACKED_FLOWS - 1));
 
     WdfSpinLockAcquire(Ctx->RuleLock);
+    if (!NpAppHashesLocked(Ctx, AppIdValue, &pathHash, &baseHash)) {
+        WdfSpinLockRelease(Ctx->RuleLock);
+        return;
+    }
     e = &Ctx->Flows[idx];
     if (e->used && e->flowId == flowId) {
         e->pathHash = pathHash;
         e->baseHash = baseHash;
         e->family = Family;
         e->proto = Proto;
-        e->appIsNtPath = isNtPath;
         WdfSpinLockRelease(Ctx->RuleLock);
         return;
     }
-    e->used = 0;
-    e->flowId = flowId;
-    e->pathHash = pathHash;
-    e->baseHash = baseHash;
-    e->family = Family;
-    e->proto = Proto;
-    e->appIsNtPath = isNtPath;
-    e->generation++;
-    if (e->generation == 0) e->generation = 1;
-    token = ((UINT64)e->generation << 32) | (UINT64)idx;
-    e->used = 1;
-    WdfSpinLockRelease(Ctx->RuleLock);
+    {
+        UINT64 oldFlowId = 0;
+        UINT8 oldFamily = 0;
+        if (e->used && e->flowId != 0) {
+            oldFlowId = e->flowId;
+            oldFamily = e->family;
+        }
+        e->used = 0;
+        e->flowId = flowId;
+        e->pathHash = pathHash;
+        e->baseHash = baseHash;
+        e->family = Family;
+        e->proto = Proto;
+        e->generation++;
+        if (e->generation == 0) e->generation = 1;
+        token = ((UINT64)e->generation << 32) | (UINT64)idx;
+        e->used = 1;
+        WdfSpinLockRelease(Ctx->RuleLock);
+
+        /* A direct-mapped slot was reused while the old flow was still alive:
+         * drop its context association first so it cannot leak forever and
+         * block callout unregistration at driver unload. */
+        if (oldFlowId) {
+            if (oldFamily == 4 && Ctx->CalloutIdAuthV4) {
+                (VOID)FwpsFlowRemoveContext0(oldFlowId, FWPS_LAYER_ALE_AUTH_CONNECT_V4, Ctx->CalloutIdAuthV4);
+            } else if (oldFamily == 6 && Ctx->CalloutIdAuthV6) {
+                (VOID)FwpsFlowRemoveContext0(oldFlowId, FWPS_LAYER_ALE_AUTH_CONNECT_V6, Ctx->CalloutIdAuthV6);
+            }
+        }
+    }
 
     status = FwpsFlowAssociateContext0(flowId, LayerId, CalloutId, token);
     if (!NT_SUCCESS(status)) {
@@ -394,38 +668,6 @@ typedef struct _NP_BLOCK_MATCH {
     UINT8  protoMask;
     UINT8  famMask; /* bit0 = IPv4 blocked, bit1 = IPv6 blocked */
 } NP_BLOCK_MATCH;
-
-static BOOLEAN NpBlockRuleHashes(
-    _In_ const WCHAR* Path,
-    _In_ ULONG MaxChars,
-    _Out_ UINT64* PathHash,
-    _Out_ UINT64* BaseHash,
-    _Out_ UINT8* HasSlash,
-    _Out_ UINT8* Wildcard)
-{
-    ULONG chars = 0, baseStart = 0, i;
-
-    while (chars < MaxChars && Path[chars] != 0) chars++;
-    if (chars == 0) return FALSE;
-    if (chars == 1 && Path[0] == L'*') {
-        *PathHash = 0;
-        *BaseHash = 0;
-        *HasSlash = 0;
-        *Wildcard = 1;
-        return TRUE;
-    }
-    *Wildcard = 0;
-    *HasSlash = 0;
-    for (i = 0; i < chars; i++) {
-        if (Path[i] == L'\\') {
-            *HasSlash = 1;
-            baseStart = i + 1;
-        }
-    }
-    *PathHash = NpHashFlowChars(Path, chars);
-    *BaseHash = NpHashFlowChars(Path + baseStart, chars - baseStart);
-    return TRUE;
-}
 
 /* Abort every tracked flow whose app is blocked (zero target / cutoff) for
  * its address family by the current rule table. Called after SET_RULES has
@@ -450,16 +692,16 @@ VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx)
         NP_BLOCK_MATCH* b;
         UINT8 famMask = 0;
 
-        if (!r->enabled) continue;
+        if (!r->enabled || !r->pathValid) continue;
         if (r->v4Addr == 0 || (r->cutoff & NETPICKER_CUTOFF_V4)) famMask |= 0x1;
         if (NpIsZeroV6(r->v6Addr) || (r->cutoff & NETPICKER_CUTOFF_V6)) famMask |= 0x2;
         if (famMask == 0) continue;
         b = &matches[matchCount];
         RtlZeroMemory(b, sizeof(*b));
-        if (!NpBlockRuleHashes(r->appPath, NETPICKER_MAX_PATH_CHARS, &b->pathHash, &b->baseHash,
-                               &b->hasSlash, &b->wildcard)) {
-            continue;
-        }
+        b->pathHash = r->appPathHash;
+        b->baseHash = r->baseNameHash;
+        b->hasSlash = r->hasSlash;
+        b->wildcard = r->wildcard;
         b->protoMask = (UINT8)(r->protocols ? (r->protocols & 0x3) : 0x3);
         b->famMask = famMask;
         matchCount++;
@@ -492,8 +734,8 @@ VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx)
                 if (b->wildcard) {
                     match = TRUE;
                 } else if (b->hasSlash) {
-                    match = (e->pathHash == b->pathHash) ||
-                            (e->appIsNtPath && e->baseHash == b->baseHash);
+                    /* complete canonical path only; no file-name fallback */
+                    match = (e->pathHash == b->pathHash);
                 } else {
                     match = (e->baseHash == b->baseHash);
                 }
@@ -512,6 +754,47 @@ VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx)
         WdfSpinLockAcquire(Ctx->RuleLock);
     }
     ExFreePoolWithTag(matches, NETPICKER_WFP_POOL_TAG);
+}
+
+/* Abort every tracked flow of one application (complete canonical path) so
+ * stale connections created before a rule/target change reconnect through the
+ * current rules.  Runs at PASSIVE_LEVEL (control IOCTL); abort calls happen
+ * outside RuleLock because flowDeleteFn takes the lock. */
+VOID NpAbortAppFlows(_In_ PNP_DEVICE_CONTEXT Ctx, _In_ PCUNICODE_STRING AppPath)
+{
+    WCHAR canon[NETPICKER_MAX_PATH_CHARS];
+    ULONG chars = 0, i, rounds;
+    UINT64 targetHash;
+
+    if (!Ctx || !AppPath || !AppPath->Buffer || AppPath->Length < sizeof(WCHAR)) return;
+
+    WdfSpinLockAcquire(Ctx->RuleLock);
+    if (!NpNormalizePathLocked(Ctx, AppPath, canon, NETPICKER_MAX_PATH_CHARS, &chars)) {
+        WdfSpinLockRelease(Ctx->RuleLock);
+        return;
+    }
+    WdfSpinLockRelease(Ctx->RuleLock);
+    targetHash = NpHashFlowChars(canon, chars);
+
+    for (rounds = 0; rounds < 64; rounds++) {
+        UINT64 ids[128];
+        ULONG idCount = 0;
+
+        WdfSpinLockAcquire(Ctx->RuleLock);
+        for (i = 0; i < NETPICKER_MAX_TRACKED_FLOWS && idCount < 128; i++) {
+            NP_TRACKED_FLOW* e = &Ctx->Flows[i];
+            if (!e->used) continue;
+            if (e->pathHash != targetHash) continue;
+            ids[idCount++] = e->flowId;
+            e->used = 0;
+        }
+        WdfSpinLockRelease(Ctx->RuleLock);
+
+        for (i = 0; i < idCount; i++) {
+            (VOID)FwpsFlowAbort0(ids[i]);
+        }
+        if (idCount < 128) break;
+    }
 }
 
 static BOOLEAN NpIsRewritableExplicitV4(_In_ UINT32 AddrNbo)
@@ -1432,22 +1715,82 @@ fail:
     if (Ctx->CalloutIdOutGuardV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV4); Ctx->CalloutIdOutGuardV4 = 0; }
     if (Ctx->CalloutIdOutGuardV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV6); Ctx->CalloutIdOutGuardV6 = 0; }
     g_Ctx = NULL;
-    InterlockedExchange(&Ctx->BfeReady, 0);
+    InterlockedExchange(&Ctx->BfeReady, (LONG)status);
     return status;
+}
+
+static VOID NpRemoveTrackedFlowContexts(_In_ PNP_DEVICE_CONTEXT Ctx)
+{
+    ULONG i;
+
+    for (i = 0; i < NETPICKER_MAX_TRACKED_FLOWS; i++) {
+        UINT64 flowId = 0;
+        UINT8 family = 0;
+
+        WdfSpinLockAcquire(Ctx->RuleLock);
+        if (Ctx->Flows[i].used && Ctx->Flows[i].flowId != 0) {
+            flowId = Ctx->Flows[i].flowId;
+            family = Ctx->Flows[i].family;
+            Ctx->Flows[i].used = 0;
+            Ctx->Flows[i].flowId = 0;
+        }
+        WdfSpinLockRelease(Ctx->RuleLock);
+
+        if (!flowId) continue;
+        if (family == 4 && Ctx->CalloutIdAuthV4) {
+            (VOID)FwpsFlowRemoveContext0(flowId, FWPS_LAYER_ALE_AUTH_CONNECT_V4, Ctx->CalloutIdAuthV4);
+        } else if (family == 6 && Ctx->CalloutIdAuthV6) {
+            (VOID)FwpsFlowRemoveContext0(flowId, FWPS_LAYER_ALE_AUTH_CONNECT_V6, Ctx->CalloutIdAuthV6);
+        }
+    }
+}
+
+static VOID NpUnregisterCallout(_In_ PNP_DEVICE_CONTEXT Ctx, _Inout_ UINT32* CalloutId, _In_ BOOLEAN IsAuth)
+{
+    ULONG attempt;
+
+    if (!*CalloutId) return;
+
+    for (attempt = 0; attempt < 200; attempt++) {
+        NTSTATUS st = FwpsCalloutUnregisterById0(*CalloutId);
+        if (st != STATUS_DEVICE_BUSY) {
+            KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "NetPickerWfp: callout %u unregister status 0x%x\n", *CalloutId, st));
+            *CalloutId = 0;
+            return;
+        }
+        /* Flows with a context associated on this callout block unregister.
+         * Remove contexts and retry briefly; contexts may also be mid-teardown. */
+        if (IsAuth) {
+            NpRemoveTrackedFlowContexts(Ctx);
+        }
+        {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -10000; /* 1 ms */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+    }
+    KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "NetPickerWfp: callout %u still busy at unload\n", *CalloutId));
+    *CalloutId = 0;
 }
 
 VOID NpWfpUnregister(_In_ PNP_DEVICE_CONTEXT Ctx)
 {
     if (!Ctx) return;
 
-    if (Ctx->CalloutIdV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdV4); Ctx->CalloutIdV4 = 0; }
-    if (Ctx->CalloutIdV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdV6); Ctx->CalloutIdV6 = 0; }
-    if (Ctx->CalloutIdConnectV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdConnectV4); Ctx->CalloutIdConnectV4 = 0; }
-    if (Ctx->CalloutIdConnectV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdConnectV6); Ctx->CalloutIdConnectV6 = 0; }
-    if (Ctx->CalloutIdAuthV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdAuthV4); Ctx->CalloutIdAuthV4 = 0; }
-    if (Ctx->CalloutIdAuthV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdAuthV6); Ctx->CalloutIdAuthV6 = 0; }
-    if (Ctx->CalloutIdOutGuardV4) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV4); Ctx->CalloutIdOutGuardV4 = 0; }
-    if (Ctx->CalloutIdOutGuardV6) { FwpsCalloutUnregisterById0(Ctx->CalloutIdOutGuardV6); Ctx->CalloutIdOutGuardV6 = 0; }
+    /* Drop flow contexts before unregistering the AUTH callouts; otherwise
+     * FwpsCalloutUnregisterById0 returns STATUS_DEVICE_BUSY for live flows and
+     * the next driver load fails with STATUS_FWP_ALREADY_EXISTS. */
+    NpRemoveTrackedFlowContexts(Ctx);
+
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdAuthV4, TRUE);
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdAuthV6, TRUE);
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdV4, FALSE);
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdV6, FALSE);
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdConnectV4, FALSE);
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdConnectV6, FALSE);
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdOutGuardV4, FALSE);
+    NpUnregisterCallout(Ctx, &Ctx->CalloutIdOutGuardV6, FALSE);
+
     InterlockedExchange(&Ctx->BfeReady, 0);
     g_Ctx = NULL;
 

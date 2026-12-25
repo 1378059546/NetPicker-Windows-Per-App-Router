@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "../Theme.js" as Theme
 import "../Grouping.js" as Grouping
+import "../Coverage.js" as Coverage
 import "../components"
 
 Item {
@@ -15,6 +16,31 @@ Item {
     readonly property var counts: st.counts || ({ split: 0, blocked: 0, effective: 0, strict: 0, compat: 0, max: 32 })
     // Groups whose related helper rows are expanded (collapsed by default).
     property var expanded: ({})
+    // Live split connections still using a non-target local IP.
+    readonly property var staleList: st.staleConnections || []
+    readonly property var staleNames: {
+        var seen = ({})
+        var out = []
+        for (var i = 0; i < page.staleList.length; i++) {
+            var r = page.staleList[i]
+            if (!r) continue
+            var key = String(r.app || r.path || r.name || "")
+            if (!key.length || seen[key]) continue
+            seen[key] = true
+            out.push(String(r.name || key))
+        }
+        return out
+    }
+    readonly property string staleSummary: page.staleNames.join(" · ")
+    // Split-bound processes/services that are still outside any rule.
+    readonly property var uncoveredSplit: {
+        var src = st.uncoveredProcesses || []
+        var out = []
+        for (var i = 0; i < src.length; i++) {
+            if (src[i] && src[i].split) out.push(src[i])
+        }
+        return out
+    }
 
     readonly property string selectedIp: String(st.selectedIp || "")
     readonly property string selectedNicName: String(st.selectedNic || "")
@@ -141,6 +167,107 @@ Item {
                 hint: st.active ? tr("规则已下发到 WFP 驱动") : tr("添加应用后自动生效")
                 glyph: st.active ? "\uE73E" : "\uE769"
                 tone: st.active ? Theme.green : Theme.muted
+            }
+        }
+
+        // ---- stale-connection warning ----
+        Rectangle {
+            objectName: "npStaleBanner"
+            visible: page.staleNames.length > 0
+            Layout.fillWidth: true
+            implicitHeight: 54
+            radius: 10
+            color: Theme.rgba(Theme.amber, 0.11)
+            border.width: 1
+            border.color: Theme.rgba(Theme.amber, 0.45)
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 10
+                spacing: 10
+                Text {
+                    text: "\uE7BA"
+                    font.family: Theme.iconFont
+                    font.pixelSize: 16
+                    color: Theme.amber
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Text {
+                        Layout.fillWidth: true
+                        text: trf("检测到 {1} 个应用仍有旧连接未走目标网卡", page.staleNames.length)
+                        color: Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: trf("受影响: {1}。可点击「断开旧连接」促使应用重连，或手动重启应用。", page.staleSummary)
+                        color: Theme.dim
+                        font.family: Theme.font
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
+                }
+                NpButton {
+                    objectName: "npAbortStale"
+                    variant: "danger"
+                    glyph: "\uE7BA"
+                    text: tr("断开旧连接")
+                    fontSize: 12
+                    implicitHeight: 30
+                    onClicked: backend.abortStaleConnections()
+                }
+            }
+        }
+
+        // ---- runtime coverage warning ----
+        Rectangle {
+            objectName: "npCoverageBanner"
+            visible: page.uncoveredSplit.length > 0
+            Layout.fillWidth: true
+            implicitHeight: 54
+            radius: 10
+            color: Theme.rgba(Theme.amber, 0.08)
+            border.width: 1
+            border.color: Theme.rgba(Theme.amber, 0.32)
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 12
+                spacing: 10
+                Text {
+                    text: "\uE946"
+                    font.family: Theme.iconFont
+                    font.pixelSize: 16
+                    color: Theme.amber
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Text {
+                        Layout.fillWidth: true
+                        text: trf("有 {1} 个关联进程/服务尚未纳入规则", page.uncoveredSplit.length)
+                        color: Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: Coverage.summary(page.uncoveredSplit, page.tr, page.trf, 2)
+                        color: Theme.dim
+                        font.family: Theme.font
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
+                }
             }
         }
 

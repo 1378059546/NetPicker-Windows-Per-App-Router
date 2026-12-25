@@ -1,9 +1,9 @@
 # NetPicker WFP 兼容性矩阵（PoC-3）
 
-> 状态：PoC-1/PoC-2/PoC-3 已闭环（显式 bind strict、TCP connect 重定向、IPv6 改写、服务化自启动）；2026-12-17 新增 **ALE_AUTH_CONNECT 层 fail-closed 阻断 + 内核出站守卫（零看门狗窗口）+ 旧目标地址阻断 + 每地址族 cutoff + GUI 180ms 看门狗 + 托盘驻留/开机自启/.lnk 解析**；2026-12-18 修复 **显式绑定 UDP（TIM 等）泄漏**（AUTH_CONNECT 本地地址必须等于目标 + GUI 默认 strict/模式切换），已在隔离 VM 与宿主机验证；UWP/AppContainer 仍待补齐。  
-> 测试日期：2026-12-12（本机）、2026-12-14（Hyper-V VM）、2026-12-17（Hyper-V VM + 宿主机）、2026-12-18（Hyper-V VM + 宿主机）  
+> 状态：PoC-1/PoC-2/PoC-3 已闭环（显式 bind strict、TCP connect 重定向、IPv6 改写、服务化自启动）；2026-12-17 新增 **ALE_AUTH_CONNECT 层 fail-closed 阻断 + 内核出站守卫（零看门狗窗口）+ 旧目标地址阻断 + 每地址族 cutoff + GUI 180ms 看门狗 + 托盘驻留/开机自启/.lnk 解析**；2026-12-18 修复 **显式绑定 UDP（TIM 等）泄漏**（AUTH_CONNECT 本地地址必须等于目标 + GUI 默认 strict/模式切换），已在隔离 VM 与宿主机验证；UWP/AppContainer 仍待补齐；2026-12-25 完成 **无泄漏加固（完整路径匹配、全产品目录扫描、运行时覆盖/回填、旧连接检测与中止）与驱动卸载/重载修复（清理流上下文、callout 注销重试）**，并在 Hyper-V VM 与宿主机回归验证（8 种界面语言与测试签名驱动限制说明保持不变）。  
+> 测试日期：2026-12-12（本机）、2026-12-14（Hyper-V VM）、2026-12-17（Hyper-V VM + 宿主机）、2026-12-18（Hyper-V VM + 宿主机）、2026-12-22（VM + 宿主机）、2026-12-25（Hyper-V VM + 宿主机）  
 > 环境：Windows x64，testsigning on，BFE running，WDK 10.0.19041 + VS2019 BuildTools  
-> 驱动：`build/poc0/NetPickerWfp.sys`（KMDF control device `\\.\NetPickerWfp`，`driverVersion=2`）  
+> 驱动：`build/poc0/NetPickerWfp.sys`（KMDF control device `\\.\NetPickerWfp`，`driverVersion=2`；2026-12-25 构建 38,280 字节，SHA-256 前缀 `FB566006B3752C46`）  
 > WFP 对象：1 provider + 1 sublayer + **8 callout + 8 filter**（BindRedirect V4/V6、ConnectRedirect V4/V6、AuthConnect V4/V6、OutboundGuard V4/V6）  
 > Filter 注入：`tools/rulectl/wfp_setup.exe install-service`（`NetPickerWfpAgent`，自动启动，随 BFE 重启自愈）或 `wfp_setup.exe add --wait`（动态会话）
 
@@ -363,10 +363,11 @@
 - **Fail-closed 在 `ALE_AUTH_CONNECT_V4/V6` 落地**：重定向层不能阻断；命中规则的绑定应用在 `cutoff=1`（目标网卡不可用）、规则缺少对应地址族目标、或新建流程的本地地址不等于规则目标地址时被阻断（TCP `connect` / UDP 首包），不会回落到默认网卡。非绑定应用、loopback 以及防火墙决定都不受影响（未阻断时不改 `actionType`）。`strict` 负责把显式 UDP bind 改写到目标地址；`compat` 不改写显式 bind，但错源流程会被本地地址检查阻断（fail-closed 而非回退）。GUI 新建规则默认 `strict`，并支持在应用列表切换严格/兼容。
 - Qt GUI 后台看门狗（180ms，与编辑/下发共用 `_ops_lock`）驱动实时监控 + `apply_cutoff`：目标地址消失/网卡禁用 → 对应地址族 cutoff 下发阻断；恢复 → `cutoff=0`；网卡主 IP 变化时自动跟随新地址；规则/断网列表变化仅签名不同才重推，失败自动重试。关闭窗口按设置驻留托盘或确认退出，退出时清空驱动规则与注册表 blob（保留 `rules.json` / `blocked_apps.json`）。
 - 服务化：`wfp_setup.exe install-service` 注册 `NetPickerWfpAgent`（LocalSystem、自动启动、依赖驱动服务），服务内保持动态 BFE 会话（注册 8 个 callout + 8 个 filter）并在 BFE 重启后自愈；规则表同时持久化到 `HKLM\SOFTWARE\NetPicker\RuleSetV1`，开机自动重放（回放失败每 2s 重试，直到驱动设备就绪）。
-- 匹配支持：文件名（大小写不敏感）或完整路径/路径后缀匹配（兼容 `C:\...` 与 `\Device\HarddiskVolume...\...` 形态的后缀比对）；`*` 仅用于调试。
+- 匹配支持（2026-12-25 起）：文件名（大小写不敏感）或**完整规范路径**匹配。内核维护驱动器盘符映射（`\??\X:`、`\Device\HarddiskVolumeN\...` 统一规范化为 DOS 路径 `X:\...`），在 `SET_RULES` 时预计算完整路径/文件名哈希，逐包仅规范化并哈希一次后比对；显式文件名规则（不含路径分隔符）按基名匹配，`*` 匹配全部；不再使用可能串匹配同后缀路径的旧后缀比较。`IOCTL_NETPICKER_ABORT_APP`（`rulectl.abort_app_flows` / `rulectl.py abort-app <full-path>`）按完整路径中止该应用被跟踪的全部流（`FwpsFlowAbort0`）。
 - 规则控制面：`rulectl.py add-rule/remove-rule/list-rules/refresh`，状态在 `%ProgramData%\NetPicker\rules.json`；`refresh` 重新解析接口别名对应的 IPv4（NIC 变更后手动触发）。
 - 当前规则来源：`SET_RULES`（最多 512 条，首条命中即应用）+ `SET_TARGET_V4`（PoC-1 兼容回退）。
 - `wfp_setup.exe` 需与驱动同版本重建：新增 connect redirect / ALE_AUTH_CONNECT / outbound guard 的 callout/filter 注册；旧版 `wfp_setup.exe` 只挂 bind 层。断网规则为零目标 strict 规则（`ifLuid=0`、v4/v6 目标 0），与分流规则共用 `SET_RULES`（上限 512 条），驱动在 `ALE_AUTH_CONNECT` 阻断新流并用 `FwpsFlowAbort0` 中止已跟踪的既有流。
+- 驱动卸载/重载（2026-12-25 修复）：`NpEvtDriverUnload` 在 PASSIVE_LEVEL 调用 `NpWfpUnregister`，先清理全部跟踪流上下文（包括 `NpTrackFlow` 槽位复用前的旧流上下文，避免 `FwpsFlowRemoveContext0` 遗漏）再注销 8 个 callout；注销返回 `STATUS_DEVICE_BUSY` 时以 1 ms 间隔重试（最多 200 次），`NpWfpRegister` 部分注册失败会回滚已注册 callout。WDF 随后自动调用 `NpEvtDeviceCleanup`。停止驱动前须先停止 `NetPickerWfpAgent`，否则 `sc stop NetPickerWfpPoc0` 返回 1051（依赖服务运行中）。
 
 ## 待测矩阵（未完成）
 
@@ -384,17 +385,20 @@
 | DNS 行为 | 系统解析/应用内置 DoH | 记录影响 | PARTIAL（VM） | libcurl 线程解析器在 TCP 规则下的 loopback 冲突已修复；curl 坏规则 DNS 正常、仅连接失败；DNS 由 Dnscache/svchost 发出，不随绑定应用改写 |
 | NIC 变更/下线 | 切换网卡/IP、禁用/启用 | 规则自动 fail-closed，恢复后自动放行 | DONE（VM，GUI） | GUI 每秒检测目标地址：禁用网卡 ~1s 写 `cutoff=1`，启用后 ~1s 写 `cutoff=0`；`rules.json` 为持久判据 |
 | 开机回放 | 重启 guest | 规则自动恢复 | DONE（VM，修复后） | 注册表 blob 回放 `rulesLoaded=1`；修复前开机首次回放可能因驱动设备未就绪而丢失 |
+| 完整路径匹配 + 单应用中止 | 同基名不同目录 A/B、仅文件名规则、`ABORT_APP` | 路径规则只命中目标，同名不误伤；仅中止目标应用 | DONE（VM，2026-12-25） | 规则 A 仅 A 被重定向（`ERR:10051`）、B 走默认源 `172.17.102.155`；反向规则仅 B；文件名规则两者都命中；`ABORT_APP(A)` 中止 A 的保持连接而 B 保持存活；A 新连接继续按规则重定向 |
+| 旧连接中止兜底 | 驱动已跟踪流 + 未跟踪/驱动前流 | 两者都被中止并按规则重连 | DONE（VM，2026-12-25） | 直接 `SetTcpEntry rc=0`、子进程 `ConnectionResetError`；未跟踪流驱动 `ABORT_APP` 无操作（`rc=0`）后兜底 `SetTcpEntry rc=0`、子进程 `ConnectionResetError` |
+| 驱动停止/重载 | `NetPickerWfpAgent` → `NetPickerWfpPoc0` 停止后重启 | 重载成功、`bfeReady=1`、规则路径可用 | DONE（VM，2026-12-25） | 修复前注销 AUTH_CONNECT callout 返回 `STATUS_DEVICE_BUSY` 且下次加载 `STATUS_FWP_ALREADY_EXISTS`；修复后 stop/start 四步进入 Running/`bfeReady=1`，规则与过滤路径正常 |
 | Win10 22H2/Win11 23H2+ | - | 行为一致 | TODO | 当前已覆盖 Win10 22H2 VM |
 
 ## 已知限制
 
-- 规则携带具体地址：Qt GUI 看门狗会在网卡主 IP 变化后把规则目标自动更新为新地址并恢复放行（旧源地址的旧连接仍被守卫阻断，需重启应用）；`rulectl.py refresh` 仅用于无 GUI 时的接口别名刷新。
+- 规则携带具体地址：Qt GUI 看门狗会在网卡主 IP 变化后把规则目标自动更新为新地址并恢复放行（旧源地址的旧连接会被守卫阻断，“实时连接”卡片会标记本地源地址不等于目标地址的旧连接并提供“断开旧连接”）；`rulectl.py refresh` 仅用于无 GUI 时的接口别名刷新。
 - 双栈规则需要同时带 v4/v6 目标；只有一族的规则会让另一族被 fail-closed 阻断（这是有意行为，避免从默认网卡泄漏）。
 - 链路本地 IPv6（`fe80::/10`）显式 bind 在 strict 下不改写（scope id 处理未实现）；全局/ULA 地址与 connect 重定向可用。
 - connect 级重定向仅 TCP；UDP 出口依赖 bind（显式 bind 需 `strict`）。
 - 无 UWP/AppContainer 包身份匹配（`MATCH_UWP_PFN` 结构已预留，未实现）；UWP 真实校验需要交互桌面。
-- 未做签名/发布级安装包（当前 test-sign + 手工 `sc create` + `install-service`）；IOCTL 安全描述符仍为 PoC 宽松策略。
-- 应用断网的“既有流中止”仅覆盖驱动已跟踪的流（建立/授权时记入流表）；已存在但未被跟踪的 UDP 流可能要到下一次首包/授权才被阻断；断网列表与分流规则合计上限 512 条。
+- 未做签名/发布级安装包（当前 test-sign + 手工 `sc create` + `install-service`）；IOCTL 安全描述符仍为 PoC 宽松策略。驱动为测试签名：须关闭 Secure Boot 并开启 Windows 测试模式（`testsigning on`），不得用于生产、共享或含敏感数据的机器；GUI 支持 8 种界面语言（简体中文、English、日本語、Deutsch、Français、Español、Italiano、한국어）。
+- 应用断网的“既有流中止”仅覆盖驱动已跟踪的流（建立/授权时记入流表）；已存在但未被跟踪的流由 GUI 先用 `IOCTL_NETPICKER_ABORT_APP` 请求驱动中止，再对 IPv4 TCP 使用 `SetTcpEntry` 兜底；仍无法覆盖的 UDP 流要到下一次首包/授权才被阻断（fail-closed 守卫保证不会回落到默认网卡）；断网列表与分流规则合计上限 512 条。绑定或断网主程序时会递归扫描整个产品安装根目录，不设 8 个上限，仅受 512 条规则剩余预算约束；`%SystemRoot%` 下的系统自有二进制永不自动加入，仅在其拥有非回环流量时作为未覆盖项报告。
 - Qt GUI 的拖拽/对话框交互已在宿主机通过真实鼠标事件与源码全量测试验证（VM 无交互桌面），未在 VM session 0 中自动化；VM 验证覆盖驱动零目标规则阻断、既有流中止、解除恢复与持久化合并逻辑。
 - 重启回放时注册表 blob 的 `cutoff` 按设计归零，开机到 GUI 打开之间不会保持“网卡不可用即阻断”；GUI 打开后立即重算。
 
@@ -413,3 +417,27 @@
 | 冻结 exe 回归 | `build\frozen_ui_test.py`（选择窗口 + 原生文件对话框选入 Chrome→取消） | PASS | 默认中文流程通过，QML 日志增量 0、无 fatal |
 | README 校验 | `build\check_readmes.py` | PASS | 8 份 README 均 304 行、29 个标题；切换器、内部锚点、截图路径、代码块全部通过 |
 | 新冻结包 | `pyinstaller packaging\NetPicker.spec` 生成 `build\gui-dist\NetPicker.exe`，重建 `dist\NetPicker-friend-test.zip` | PASS | exe 174,979,918 字节，SHA-256 `A8FA85767AE0D6A363F6B079DCD95DD1DBF05D291DBB2F7F06A0B2E9B24EEBCF`；zip 181,726,909 字节，SHA-256 `4D15E8FEEF41DD3C26A65887AE14A0500F55DE455714C61574D803519F59DF82`（16 项，`testzip None`），`dist\SHA256SUMS.txt` 同步 |
+
+### 无泄漏加固与驱动重载修复（2026-12-25，Hyper-V VM + 宿主机）
+
+范围：四项用户可见的零泄漏加固 + 驱动卸载/重载根因修复。所有驱动运行验证只在隔离 VM `NetPickerTest-Gen1` 进行，未改动宿主机网络/驱动/服务；GUI 版本升为 2.7；界面语言保持 8 种（zh-CN、en、ja、de、fr、es、it、ko）。
+
+**改动**
+- **完整路径内核匹配**：内核维护驱动器盘符映射，把 `\??\X:` 与 `\Device\HarddiskVolumeN\...` 统一规范化为 DOS 路径 `X:\...`；`SET_RULES` 时预计算完整路径/基名哈希，逐包仅规范化并哈希一次后比对。含路径分隔符的规则只匹配完整规范路径；显式文件名规则按基名匹配；`*` 匹配全部；不再用后缀字符串比较（避免 `C:\Other\app.exe` 误命中 `C:\Tools\app.exe`）。
+- **关联进程扫描不再设 8 个上限**：绑定或断网主程序时递归扫描整个产品安装根目录，结果按完整规范路径去重，仅受 512 条规则总预算约束；不依赖默认网卡的系统自有二进制（`%SystemRoot%` 下）永不自动加入。
+- **运行时覆盖/回填**：后台持续检查新启动的辅助进程、子进程与 Windows 服务，自动补齐缺失规则；对尚未被规则覆盖的进程/服务，只有在其拥有非回环本地 IP 的流量时才报告，并区分角色（应用/服务/辅助/子进程）与原因（系统自有/规则预算不足）。
+- **旧连接检测与中止**：绑定应用的活跃 socket 若本地源地址不等于规则目标地址则标记为旧连接；`实时连接` 卡片提供“断开旧连接”按钮。依次调用驱动 `IOCTL_NETPICKER_ABORT_APP`（按完整路径对已跟踪流执行 `FwpsFlowAbort0`）与 `netpicker_core.abort_tcp_connections`（IPv4 TCP `SetTcpEntry` 兜底），并在连接建立后继续强制按当前规则重连；`rulectl.py abort-app <full-path>` / `rulectl.abort_app_flows()` 提供等价 CLI/API。
+- **驱动卸载/重载修复**：`NpTrackFlow` 在复用直接映射槽位前移除旧流上下文；`NpRemoveTrackedFlowContexts` 在注销前清理全部跟踪流上下文（`FwpsFlowRemoveContext0`），避免活跃流上下文使 `FwpsCalloutUnregisterById0` 返回 `STATUS_DEVICE_BUSY`、下次加载报 `STATUS_FWP_ALREADY_EXISTS`；`NpUnregisterCallout` 对 `STATUS_DEVICE_BUSY` 以 1 ms 间隔重试最多 200 次；`NpWfpRegister` 部分注册失败时回滚；`NpEvtDriverUnload` 在 PASSIVE_LEVEL 注销，随后由 WDF 调用 `NpEvtDeviceCleanup`。停止顺序：先 `NetPickerWfpAgent` 再 `NetPickerWfpPoc0`（否则 `sc stop` 返回 1051）。
+- **界面/文档**：8 份 README（各 304 行/29 标题）、`docs/wfp-poc0-build.md`、`driver/README.md`、`使用说明.txt`、`朋友安装指南.txt` 同步上述行为；GUI 版本 `2.7`；所有发布说明保留 8 语言说明与测试签名驱动警告（须关闭 Secure Boot 并开启 Windows 测试模式，不得用于生产、共享或含敏感数据的机器）。
+
+| 场景 | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 驱动修复构建 | `scripts\build-poc0.ps1` + 测试证书 `CN=NetPickerWfpTestCert` | PASS | `build\poc0\NetPickerWfp.sys` 38,280 字节，SHA-256 前缀 `FB566006B3752C46`，证书指纹 `BD21D9AF64B4CFC0E5DED1B3E523994806548CAB`；VM 验证使用同源码测试构建（部署名 `C:\NetPicker\build\poc0\NetPickerWfp_fix2.sys`），随后发布前用 `build-poc0.ps1` 重新签名生成当前 `FB566006B3752C46` |
+| 完整路径 + 驱动中止 | `build\poc0\vm_fullpath_abort_test.py`（外部 `223.5.5.5:80` 判别源地址） | PASS（`VM FULLPATH/ABORT OK`） | A 路径规则：A 连接 `ERR:10051`（`WSAENETUNREACH`）、B 源地址 `172.17.102.155`；A 访问目标 `10.77.0.1` 源为 `10.77.0.2`；反向规则仅 B 命中；仅文件名规则 A/B 均命中；`ABORT_APP(A)` 中止 A 的保持 TCP 而 B 存活，A 新连接继续按规则重定向，随后 `ABORT_APP(B)` 成功 |
+| 未跟踪流中止兜底 | `build\poc0\vm_abort_fallback_test.py`（VM 本地 `KeepAliveServer` 于 `172.17.102.155`） | PASS（`VM ABORT FALLBACK OK`） | 直接兜底：`SetTcpEntry rc=0`，子进程 `ConnectionResetError`；驱动前/未跟踪流：驱动 `ABORT_APP` 无操作（`rc=0`），回退 `SetTcpEntry rc=0`，子进程 `ConnectionResetError` |
+| 驱动停止/重载循环 | VM 管理员：停止 agent + 停止驱动 → 启动驱动 → 启动 agent；规则/过滤验证 | PASS | 驱动 `Running`/`bfeReady=1`，agent 启动后仍 `Running`/`bfeReady=1`，规则与过滤路径生效；测试结束规则已清空，外网连通 `net=True` |
+| 宿主机回归 | `related_logic_test.py`、`rule_limit_test.py`、`related_backend_test.py`、`related_split_test.py`、`runtime_coverage_test.py`、`abort_api_test.py`、`check_i18n.py`、`i18n_all_test.py`、`check_readmes.py` | PASS | 全部退出码 0；完整路径/中止 API/覆盖回填/旧连接逻辑与 8 语言检查通过 |
+| 8 语言冻结 exe | `build\frozen_i18n_all_test.py`（2.7 新 exe，真实鼠标依次切换 de/fr/es/it/ko/en/ja/zh） | PASS | 8 种语言标题与设置页切换正常，截图 `build\l10n_shots\frozen_l10n_<code>_settings.png`，QML 日志增量 0、无 fatal |
+| 冻结 exe 回归 | `build\frozen_ui_test.py`（选择窗口 + 原生文件对话框选入 Chrome→取消） | PASS | 默认中文流程通过，QML 日志增量 0、无 fatal |
+
+**发布记录（2026-12-25 重建）**：GUI 版本 `2.7`（8 种界面语言：简体中文 / English / 日本語 / Deutsch / Français / Español / Italiano / 한국어）；`NetPicker.exe` 175,004,752 字节，SHA-256 `E0B2C7D348B33D9F29FEB4436473FBE99E44235E02ACD733B9E036909D1F6F5`；驱动 `NetPickerWfp.sys` 38,280 字节，SHA-256 `FB566006B3752C4672DAEEE65FA20E5B7CB43949362F1EA9C5F2F454400B264B`；`rulectl.exe` 8,250,949 字节，SHA-256 `025BC0A42450D2867E9053211DF496550D49CC52DA536A50E3DAF9F9ADA47756`；好友包 `dist\NetPicker-friend-test.zip` 181,754,362 字节，SHA-256 `352179AE2FA2D7E37036A7AF83826CA16B10BBBA714C08B98AAC4F5061E0060C`（16 项，`testzip None`，桌面副本同步），`dist\SHA256SUMS.txt` 已同步。宿主机运行中的 `NetPickerWfpPoc0` 驱动路径（`dist\NetPicker-v2\build\poc0\NetPickerWfp.sys`）按安全约束未替换，VM 验证使用修复驱动副本；新驱动随好友包发布。所有发布材料保留测试签名驱动警告：须关闭 Secure Boot 并开启 Windows 测试模式，不得用于生产、共享或含敏感数据的电脑。

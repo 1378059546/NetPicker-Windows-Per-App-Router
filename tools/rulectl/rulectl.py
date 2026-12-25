@@ -8,6 +8,7 @@ Usage:
   python tools/rulectl/rulectl.py remove-rule <app.exe|full-path>
   python tools/rulectl/rulectl.py list-rules
   python tools/rulectl/rulectl.py refresh
+  python tools/rulectl/rulectl.py abort-app <full-path>
   python tools/rulectl/rulectl.py clear-rules
   python tools/rulectl/rulectl.py set-target <app.exe> <ipv4>   (PoC-1 compat)
   python tools/rulectl/rulectl.py clear-target                   (PoC-1 compat)
@@ -15,7 +16,10 @@ Usage:
 Notes:
   - Requires BFE filters to be active (tools/rulectl/wfp_setup.exe add --wait,
     or the NetPickerWfpAgent service once installed).
-  - app match is case-insensitive; accepts filename or full path (suffix match).
+  - app match is case-insensitive; a path-containing rule matches the complete
+    canonical full path (filename-only rules match by base name; "*" matches all).
+  - abort-app asks the driver to abort all tracked flows whose complete
+    normalized app path matches <full-path>, forcing immediate reconnect.
   - Rewrites IPv4 source selection two ways:
       * bind redirect: wildcard binds always; explicit unicast binds in "strict" mode
       * connect redirect: outbound TCP source address for apps that never bind
@@ -55,6 +59,7 @@ IOCTL_NETPICKER_SET_RULES = ctl_code(FILE_DEVICE_NETWORK, 0x802, METHOD_BUFFERED
 IOCTL_NETPICKER_CLEAR_RULES = ctl_code(FILE_DEVICE_NETWORK, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 IOCTL_NETPICKER_SET_TARGET_V4 = ctl_code(FILE_DEVICE_NETWORK, 0x804, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 IOCTL_NETPICKER_CLEAR_TARGET = ctl_code(FILE_DEVICE_NETWORK, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+IOCTL_NETPICKER_ABORT_APP = ctl_code(FILE_DEVICE_NETWORK, 0x806, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 NETPICKER_MAX_APP_NAME_CHARS = 64
 NETPICKER_MAX_PATH_CHARS = 520
@@ -134,6 +139,14 @@ class RuleSetV1(ctypes.Structure):
         ("version", wintypes.ULONG),
         ("ruleCount", wintypes.ULONG),
         ("reserved", wintypes.ULONG),
+    ]
+
+
+class AbortAppV1(ctypes.Structure):
+    _fields_ = [
+        ("structSize", wintypes.ULONG),
+        ("reserved", wintypes.ULONG),
+        ("appPath", wintypes.WCHAR * NETPICKER_MAX_PATH_CHARS),
     ]
 
 
@@ -480,6 +493,35 @@ def cmd_set_rule(app: str, ipv4_or_iface: str, proto: str = "both", mode: str = 
     print(f"rule set: app={rule['app']} target={rule['target']} proto={rule['proto']} mode={rule['mode']} (replaced all)")
 
 
+def abort_app_flows(app_path: str) -> None:
+    """Ask the driver to abort all tracked flows of one application (complete
+    path) so old sockets reconnect through the current rules."""
+    path = str(app_path or "")
+    if not path:
+        raise ValueError("empty app path")
+    if len(path) >= NETPICKER_MAX_PATH_CHARS:
+        raise ValueError("app path too long")
+    req = AbortAppV1()
+    req.structSize = ctypes.sizeof(AbortAppV1)
+    req.reserved = 0
+    req.appPath = path
+    h = open_device()
+    try:
+        returned = wintypes.DWORD(0)
+        ok = DeviceIoControl(h, IOCTL_NETPICKER_ABORT_APP,
+                             ctypes.byref(req), ctypes.sizeof(req),
+                             None, 0, ctypes.byref(returned), None)
+        if not ok:
+            raise OSError(ctypes.get_last_error(), "DeviceIoControl(ABORT_APP) failed")
+    finally:
+        CloseHandle(h)
+
+
+def cmd_abort_app(app_path: str) -> None:
+    abort_app_flows(app_path)
+    print(f"abort requested: app={app_path}")
+
+
 def cmd_set_target(app_name: str, ipv4: str):
     t = TargetV4()
     t.structSize = ctypes.sizeof(TargetV4)
@@ -574,6 +616,12 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "refresh":
         cmd_refresh()
+        return 0
+    if cmd == "abort-app":
+        if len(argv) != 3:
+            print("usage: rulectl.py abort-app <full-path>")
+            return 2
+        cmd_abort_app(argv[2])
         return 0
     print(f"unknown command: {cmd}")
     return 2

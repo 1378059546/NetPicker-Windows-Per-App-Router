@@ -60,6 +60,10 @@ DEFINE_GUID(NETPICKER_PROVIDER,
     CTL_CODE(FILE_DEVICE_NETWORK, NETPICKER_IOCTL_BASE + 4, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define IOCTL_NETPICKER_CLEAR_TARGET \
     CTL_CODE(FILE_DEVICE_NETWORK, NETPICKER_IOCTL_BASE + 5, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+/* Abort all tracked flows whose complete normalized app path matches appPath
+ * (used to force stale/pre-bind connections to reconnect through current rules). */
+#define IOCTL_NETPICKER_ABORT_APP \
+    CTL_CODE(FILE_DEVICE_NETWORK, NETPICKER_IOCTL_BASE + 6, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _NETPICKER_VERSION {
     UINT32 structSize;
@@ -80,6 +84,12 @@ typedef enum _NETPICKER_MATCH_TYPE {
 } NETPICKER_MATCH_TYPE;
 
 #define NETPICKER_MAX_PATH_CHARS 520
+
+typedef struct _NETPICKER_ABORT_APP_V1 {
+    UINT32 structSize;
+    UINT32 reserved;
+    WCHAR  appPath[NETPICKER_MAX_PATH_CHARS]; /* full DOS path of the app */
+} NETPICKER_ABORT_APP_V1, *PNETPICKER_ABORT_APP_V1;
 
 /* Per-family fail-closed mask stored in NETPICKER_RULE_V1.cutoff.
  * A rule may have an available IPv4 target while its IPv6 target vanished

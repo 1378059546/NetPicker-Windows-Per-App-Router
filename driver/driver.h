@@ -16,6 +16,8 @@
 
 #define NETPICKER_MAX_RULES 512
 #define NETPICKER_MAX_STALE_TARGETS 16
+#define NETPICKER_MAX_DRIVES 26
+#define NETPICKER_MAX_DEVICE_PREFIX 64
 /* Per-flow table used for "cut network now": every permitted outbound ALE
  * flow is remembered by a compact hash of its app path so that when a block
  * rule is pushed the kernel can abort flows that already existed. Direct
@@ -27,13 +29,22 @@ typedef struct _NP_TRACKED_FLOW {
     UINT32 used;
     UINT32 generation;
     UINT64 flowId;
-    UINT64 pathHash;
-    UINT64 baseHash;
+    UINT64 pathHash;    /* hash of complete canonical DOS path */
+    UINT64 baseHash;    /* hash of base file name (filename-only rules only) */
     UINT8  family;      /* 4 or 6 */
     UINT8  proto;       /* IPPROTO_TCP / IPPROTO_UDP */
-    UINT8  appIsNtPath; /* app id starts with single backslash (\Device\...) */
-    UINT8  reserved;
+    UINT16 reserved;
 } NP_TRACKED_FLOW, *PNP_TRACKED_FLOW;
+
+/* Drive-letter <-> NT device path map built at PASSIVE_LEVEL (see
+ * NpRefreshDriveMap).  Used to normalize \Device\HarddiskVolumeN\... app ids
+ * into DOS paths so rules match the complete normalized path. */
+typedef struct _NP_DRIVE_MAP_ENTRY {
+    UINT32 valid;
+    WCHAR  letter; /* 'A'..'Z' */
+    USHORT prefixChars;
+    WCHAR  prefix[NETPICKER_MAX_DEVICE_PREFIX]; /* e.g. \Device\HarddiskVolume3 */
+} NP_DRIVE_MAP_ENTRY, *PNP_DRIVE_MAP_ENTRY;
 
 /* Previously assigned target addresses remembered by the driver when a rule's
  * target IP changes (DHCP renew, NIC reconnect). Existing sockets keep the old
@@ -62,6 +73,15 @@ typedef struct _NP_RULE_ENTRY {
     UINT8  v6Addr[16];
     WCHAR  appPath[NETPICKER_MAX_PATH_CHARS];
     UINT32 cutoff;         /* 1 = target NIC unavailable -> block the app */
+    /* Precomputed at PASSIVE_LEVEL in SET_RULES (under RuleLock) from the
+     * canonical full path so per-packet matching only normalizes/hashes the
+     * app id once and compares hashes. */
+    UINT64 appPathHash;    /* hash of complete canonical DOS path */
+    UINT64 baseNameHash;   /* hash of canonical base file name */
+    UINT8  hasSlash;
+    UINT8  wildcard;
+    UINT8  pathValid;
+    UINT8  rulePad;
 } NP_RULE_ENTRY, *PNP_RULE_ENTRY;
 
 typedef struct _NP_DEVICE_CONTEXT {
@@ -108,6 +128,7 @@ typedef struct _NP_DEVICE_CONTEXT {
     ULONG StaleV6Count;
     ULONG StaleV6Next;
     NP_STALE_V6 StaleV6[NETPICKER_MAX_STALE_TARGETS];
+    NP_DRIVE_MAP_ENTRY Drives[NETPICKER_MAX_DRIVES];
     NP_TRACKED_FLOW Flows[NETPICKER_MAX_TRACKED_FLOWS];
 } NP_DEVICE_CONTEXT, *PNP_DEVICE_CONTEXT;
 
@@ -123,3 +144,6 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP NpEvtDeviceCleanup;
 NTSTATUS NpWfpRegister(_In_ PNP_DEVICE_CONTEXT Ctx, _In_ PDEVICE_OBJECT DeviceObject);
 VOID NpWfpUnregister(_In_ PNP_DEVICE_CONTEXT Ctx);
 VOID NpAbortBlockedFlows(_In_ PNP_DEVICE_CONTEXT Ctx);
+VOID NpRefreshDriveMap(_In_ PNP_DEVICE_CONTEXT Ctx);
+VOID NpPrepareRuleEntry(_In_ PNP_DEVICE_CONTEXT Ctx, _Inout_ PNP_RULE_ENTRY Rule);
+VOID NpAbortAppFlows(_In_ PNP_DEVICE_CONTEXT Ctx, _In_ PCUNICODE_STRING AppPath);

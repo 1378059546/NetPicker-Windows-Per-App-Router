@@ -1,5 +1,7 @@
 # PoC-0 Build / Test (WFP skeleton)
 
+> Test-signed builds only: Secure Boot must be disabled and Windows Test Mode (`testsigning`) enabled; do not use on production, shared or sensitive-data machines. The GUI ships with 8 UI languages (Simplified Chinese, English, Japanese, German, French, Spanish, Italian, Korean).
+
 This is the minimal "driver loads + callout registers + IOCTL status works" checkpoint.
 
 ## Prereqs
@@ -38,7 +40,7 @@ python .\tools\rulectl\rulectl.py status
 ```
 
 Expected:
-- `version` returns driver version 1
+- `version` returns driver version 2
 - `status` returns `bfeReady=1` when registration succeeded
 - `bindRedirectV4Hits`/`V6Hits` increase as connections/binds occur (observe-only)
 
@@ -94,12 +96,26 @@ python C:\NetPicker\tools\rulectl\rulectl.py add-rule python.exe 192.168.227.173
 python C:\NetPicker\tools\rulectl\rulectl.py list-rules
 python C:\NetPicker\tools\rulectl\rulectl.py remove-rule msedge.exe
 python C:\NetPicker\tools\rulectl\rulectl.py refresh        # re-resolve interface-alias rules
+python C:\NetPicker\tools\rulectl\rulectl.py abort-app C:\Path\To\App.exe   # abort tracked flows for one full path
 python C:\NetPicker\tools\rulectl\rulectl.py set-rule python.exe 2001:db8::99 both strict   # IPv6 target
 ```
 
-To replace the driver: stop the agent service (`wfp_setup.exe uninstall-service` or
-`sc stop NetPickerWfpAgent`), `sc stop NetPickerWfpPoc0`, overwrite the `.sys`,
-`sc start NetPickerWfpPoc0`, then `wfp_setup.exe install-service`.
+To replace or reload the driver, stop the agent service first, then the driver
+(`sc stop NetPickerWfpPoc0` alone returns error 1051 while the agent is running):
+
+```powershell
+sc.exe stop NetPickerWfpAgent
+sc.exe stop NetPickerWfpPoc0
+# overwrite build\poc0\NetPickerWfp.sys if upgrading
+sc.exe start NetPickerWfpPoc0
+sc.exe start NetPickerWfpAgent   # or: wfp_setup.exe install-service
+python .\tools\rulectl\rulectl.py status   # expect bfeReady: 1
+```
+
+On unload the driver removes all tracked WFP flow contexts and unregisters its
+callouts (with rollback/retry on `STATUS_DEVICE_BUSY`), so a stop/start cycle
+reloads cleanly without `STATUS_FWP_ALREADY_EXISTS`. The agent replays the
+persisted rule blob after it starts.
 
 ## Known PoC limits (PoC-3)
 
@@ -110,5 +126,6 @@ To replace the driver: stop the agent service (`wfp_setup.exe uninstall-service`
 - `NetPickerWfpAgent` keeps the BFE session alive and re-applies the registry rule blob
   (`HKLM\SOFTWARE\NetPicker\RuleSetV1`) after start/reboot/BFE restart. The service does not
   yet own NIC→IP resolution (use `rulectl.py refresh`).
+- Rules match the complete canonical full path (drive/device aliases normalized); filename-only rules match by base name and `*` matches all. `IOCTL_NETPICKER_ABORT_APP` aborts driver-tracked flows for one full path; the GUI additionally falls back to `SetTcpEntry` for untracked IPv4 TCP flows.
 - IOCTL security descriptor is permissive for PoC; tighten before release.
-- Test-signed driver only (`testsigning on`); no release signing/installer yet.
+- Test-signed driver only (`testsigning on`); no release signing/installer yet. Secure Boot must stay off and the build is not intended for production, shared or sensitive-data machines.
